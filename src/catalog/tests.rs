@@ -1,0 +1,599 @@
+use super::*;
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use std::{
+    fs,
+    future::Future,
+    panic, process,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+static TEST_DATABASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[tokio::test]
+#[ignore = "requires a disposable MariaDB server"]
+async fn mariadb_catalog_reopens_verified_manifests_with_current_grants() {
+    with_test_database(exercise_catalog).await;
+}
+
+async fn with_test_database<F>(exercise: impl FnOnce(MySqlConnectOptions) -> F)
+where
+    F: Future<Output = ()> + 'static,
+{
+    let socket = std::env::var_os("RUSTYBRAIN_MARIADB_TEST_SOCKET")
+        .expect("set RUSTYBRAIN_MARIADB_TEST_SOCKET to a disposable MariaDB server's socket");
+    let options = MySqlConnectOptions::new().socket(socket).username("root");
+    let administrator = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("connect on the test socket");
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sequence = TEST_DATABASE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let database = format!("rb_catalog_api_{}_{timestamp}_{sequence}", process::id());
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&administrator)
+        .await
+        .expect("create disposable database");
+    let catalog_options = options.database(&database);
+
+    let result = tokio::task::LocalSet::new()
+        .run_until(async { tokio::task::spawn_local(exercise(catalog_options)).await })
+        .await;
+    sqlx::query(&format!("DROP DATABASE {database}"))
+        .execute(&administrator)
+        .await
+        .expect("remove test database");
+    administrator.close().await;
+    if let Err(error) = result {
+        panic::resume_unwind(error.into_panic());
+    }
+}
+
+async fn exercise_catalog(options: MySqlConnectOptions) {
+    let root = tempfile::tempdir().expect("temporary package root");
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/0001_catalog.sql"))
+        .execute(&pool)
+        .await
+        .expect("apply production migration");
+
+    let catalog = MariaDbCatalog::open(pool.clone(), root.path())
+        .await
+        .unwrap();
+    let owner = caller("owner");
+    let reader = caller("reader");
+    let both = caller("both");
+    let finance = LibraryId("Finance".into());
+    let sales = LibraryId("Sales".into());
+    catalog.create_library(&owner, &finance).await.unwrap();
+    catalog.create_library(&owner, &sales).await.unwrap();
+    for (library, principal, action) in [
+        (&finance, &reader.principal_id, LibraryAction::ReadContent),
+        (&finance, &reader.principal_id, LibraryAction::ReadContent),
+        (
+            &finance,
+            &reader.principal_id,
+            LibraryAction::MaintainContent,
+        ),
+        (&finance, &both.principal_id, LibraryAction::ReadContent),
+        (&sales, &both.principal_id, LibraryAction::ReadContent),
+    ] {
+        catalog
+            .grant_action(&owner, library, principal, action)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        catalog
+            .grant_action(
+                &reader,
+                &finance,
+                &reader.principal_id,
+                LibraryAction::ManageAccess
+            )
+            .await,
+        Err(CatalogError::Unavailable)
+    ));
+
+    let identical_input = b"> A &#42; B\n";
+    let finance_manifest = br#"{"fixture":"Finance original","anchor":1}"#;
+    let sales_manifest = br#"{"fixture":"Sales original","anchor":1}"#;
+    let finance_package = fixture(
+        root.path(),
+        &finance,
+        "r1",
+        "finance-original",
+        identical_input,
+        finance_manifest,
+    );
+    let sales_package = fixture(
+        root.path(),
+        &sales,
+        "r1",
+        "sales-original",
+        identical_input,
+        sales_manifest,
+    );
+    assert_eq!(
+        finance_package.revision.sha256,
+        sales_package.revision.sha256
+    );
+    assert!(matches!(
+        catalog.register_package(&reader, &sales_package).await,
+        Err(CatalogError::Unavailable)
+    ));
+    catalog
+        .register_package(&owner, &finance_package)
+        .await
+        .unwrap();
+    catalog
+        .register_package(&owner, &sales_package)
+        .await
+        .unwrap();
+
+    let anchor = AnchorId(1);
+    let source = &finance_package.revision.source_id;
+    let old_revision = &finance_package.revision.revision_id;
+    assert!(matches!(
+        catalog
+            .issue_citation(
+                &owner,
+                &finance,
+                source,
+                old_revision,
+                &sales_package.representation_id,
+                anchor
+            )
+            .await,
+        Err(CatalogError::InvalidBinding)
+    ));
+    let finance_citation = catalog
+        .issue_citation(
+            &owner,
+            &finance,
+            source,
+            old_revision,
+            &finance_package.representation_id,
+            anchor,
+        )
+        .await
+        .unwrap();
+    let sales_citation = catalog
+        .issue_citation(
+            &owner,
+            &sales,
+            source,
+            old_revision,
+            &sales_package.representation_id,
+            anchor,
+        )
+        .await
+        .unwrap();
+    assert_ne!(finance_citation, sales_citation);
+
+    drop(catalog);
+    pool.close().await;
+
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let catalog = MariaDbCatalog::open(pool.clone(), root.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .read_citation_manifest(&reader, &finance, &finance_citation)
+            .await
+            .unwrap(),
+        (anchor, finance_manifest.to_vec()),
+    );
+    assert_eq!(
+        catalog
+            .read_citation_manifest(&both, &sales, &sales_citation)
+            .await
+            .unwrap(),
+        (anchor, sales_manifest.to_vec()),
+    );
+    let unknown = CitationId("unknown".into());
+    let wrong_workspace = Caller {
+        workspace_id: WorkspaceId("elsewhere".into()),
+        ..both.clone()
+    };
+    for (who, library, citation) in [
+        (&reader, &sales, &sales_citation),
+        (&reader, &finance, &sales_citation),
+        (&both, &finance, &sales_citation),
+        (&both, &finance, &unknown),
+        (&wrong_workspace, &finance, &finance_citation),
+    ] {
+        assert!(matches!(
+            catalog.read_citation_manifest(who, library, citation).await,
+            Err(CatalogError::Unavailable)
+        ));
+    }
+
+    let replacement_manifest = br#"{"fixture":"Finance replacement","anchor":1}"#;
+    let replacement = fixture(
+        root.path(),
+        &finance,
+        "r2",
+        "finance-replaced",
+        b"changed",
+        replacement_manifest,
+    );
+    catalog
+        .register_package(&owner, &replacement)
+        .await
+        .unwrap();
+    let replacement_citation = catalog
+        .issue_citation(
+            &owner,
+            &finance,
+            source,
+            &replacement.revision.revision_id,
+            &replacement.representation_id,
+            anchor,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .read_citation_manifest(&reader, &finance, &replacement_citation)
+            .await
+            .unwrap(),
+        (anchor, replacement_manifest.to_vec()),
+    );
+    catalog
+        .revoke_action(
+            &owner,
+            &finance,
+            &reader.principal_id,
+            LibraryAction::ReadContent,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog
+            .read_citation_manifest(&reader, &finance, &finance_citation)
+            .await,
+        Err(CatalogError::Unavailable)
+    ));
+    assert_eq!(
+        catalog
+            .read_citation_manifest(&both, &finance, &finance_citation)
+            .await
+            .unwrap(),
+        (anchor, finance_manifest.to_vec()),
+    );
+
+    // Authority is checked before touching the artifact, even when it is damaged.
+    fs::write(
+        root.path()
+            .join(finance_package.relative_directory)
+            .join("manifest.json"),
+        b"changed",
+    )
+    .unwrap();
+    assert!(matches!(
+        catalog
+            .read_citation_manifest(&reader, &finance, &finance_citation)
+            .await,
+        Err(CatalogError::Unavailable)
+    ));
+    let error = catalog
+        .read_citation_manifest(&both, &finance, &finance_citation)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .is_some_and(|error| error.kind() == io::ErrorKind::InvalidData)
+    );
+    pool.close().await;
+}
+
+fn caller(principal: &str) -> Caller {
+    Caller {
+        workspace_id: WorkspaceId("test-workspace".into()),
+        principal_id: PrincipalId(principal.into()),
+    }
+}
+
+fn fixture(
+    root: &Path,
+    library: &LibraryId,
+    revision: &str,
+    representation: &str,
+    source: &[u8],
+    manifest: &[u8],
+) -> VerifiedPackage {
+    let relative_directory = PathBuf::from(representation);
+    let directory = root.join(&relative_directory);
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("manifest.json"), manifest).unwrap();
+    // The fixture supplies the verifier's output. The seal format and the
+    // public package verifier are reviewed independently of these catalog checks.
+    VerifiedPackage {
+        workspace_id: caller("owner").workspace_id,
+        revision: SourceRevision {
+            library_id: library.clone(),
+            source_id: SourceId("same-document".into()),
+            revision_id: RevisionId(revision.into()),
+            filename: Some("same.md".into()),
+            media_type_hint: Some("text/markdown".into()),
+            byte_len: source.len() as u64,
+            sha256: Sha256::digest(source).into(),
+        },
+        representation_id: RepresentationId(representation.into()),
+        relative_directory,
+        manifest_sha256: Sha256::digest(manifest).into(),
+        anchor_ids: vec![AnchorId(1)],
+    }
+}
+
+const PLAIN_INPUT: &[u8] = "A!B\r\ncafé\r\n".as_bytes();
+const MARKDOWN_INPUT: &[u8] = b"> A &#42; B\n";
+
+#[tokio::test]
+#[ignore = "requires a disposable MariaDB server"]
+async fn mariadb_catalog_package_round_trip_survives_inspector_restart() {
+    with_test_database(exercise_package_restart).await;
+}
+
+async fn exercise_package_restart(options: MySqlConnectOptions) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("packages");
+    fs::create_dir(&root).unwrap();
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/0001_catalog.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let catalog = MariaDbCatalog::open(pool.clone(), &root).await.unwrap();
+    let library = LibraryId("finance".into());
+    let owner = caller("owner");
+    let reader = caller("reader");
+    catalog.create_library(&owner, &library).await.unwrap();
+    catalog
+        .grant_action(
+            &owner,
+            &library,
+            &reader.principal_id,
+            LibraryAction::ReadContent,
+        )
+        .await
+        .unwrap();
+    let mut citations = Vec::new();
+    for (name, input) in [("plain.txt", PLAIN_INPUT), ("note.md", MARKDOWN_INPUT)] {
+        let input_file = directory.path().join(name);
+        fs::write(&input_file, input).unwrap();
+        let original = fs::read(&input_file).unwrap();
+        let revision = SourceRevision {
+            library_id: library.clone(),
+            source_id: SourceId(name.into()),
+            revision_id: RevisionId("captured".into()),
+            filename: Some(name.into()),
+            media_type_hint: None,
+            byte_len: original.len() as u64,
+            sha256: Sha256::digest(&original).into(),
+        };
+        let representation = RepresentationId(format!("{name}-representation"));
+        let context = crate::ParseContext {
+            max_input_bytes: 4096,
+            max_buffered_text_bytes: 4096,
+            max_blocks: 20,
+            max_diagnostics: 10,
+            max_diagnostic_bytes: 1024,
+            max_coverage_ranges: 10,
+            is_cancelled: &|| false,
+        };
+        let relative = Path::new(name);
+        let package = catalog
+            .import_package(
+                &owner,
+                &revision,
+                &representation,
+                relative,
+                &original,
+                &context,
+            )
+            .await
+            .unwrap();
+        let retried = catalog
+            .import_package(
+                &owner,
+                &revision,
+                &representation,
+                relative,
+                &original,
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.anchor_ids(), package.anchor_ids());
+        let manifest: PackageManifest = serde_json::from_slice(
+            &fs::read(root.join(&package.relative_directory).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let anchor = if name.ends_with(".txt") {
+            &manifest.anchors[0]
+        } else {
+            manifest.anchors.iter().find(|anchor| matches!(
+                anchor.source, FragmentSource::Decoded(span) if &original[span.start() as usize..span.end() as usize] == b"&#42;"
+            )).unwrap()
+        };
+        assert!(package.anchor_ids().contains(&anchor.id));
+        citations.push(
+            catalog
+                .issue_citation(
+                    &owner,
+                    &library,
+                    &revision.source_id,
+                    &revision.revision_id,
+                    &representation,
+                    anchor.id,
+                )
+                .await
+                .unwrap(),
+        );
+        fs::write(&input_file, b"replacement with different contents").unwrap();
+    }
+    drop(catalog);
+    pool.close().await;
+
+    let restarted = process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "catalog::tests::package_inspector_restart_child",
+            "--nocapture",
+        ])
+        .env(
+            "RUSTYBRAIN_INSPECTOR_TEST_DATABASE",
+            options.get_database().unwrap(),
+        )
+        .env("RUSTYBRAIN_INSPECTOR_TEST_ROOT", &root)
+        .env("RUSTYBRAIN_INSPECTOR_TEST_PLAIN", &citations[0].0)
+        .env("RUSTYBRAIN_INSPECTOR_TEST_MARKDOWN", &citations[1].0)
+        .output()
+        .expect("restart the inspector in a fresh process");
+    assert!(
+        restarted.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&restarted.stdout),
+        String::from_utf8_lossy(&restarted.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&restarted.stdout).contains("Verified both reopened selections")
+    );
+}
+
+#[tokio::test]
+#[ignore = "child process for the MariaDB inspector restart test"]
+async fn package_inspector_restart_child() {
+    let Some(database) = std::env::var_os("RUSTYBRAIN_INSPECTOR_TEST_DATABASE") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("RUSTYBRAIN_INSPECTOR_TEST_ROOT").unwrap());
+    let plain = CitationId(std::env::var("RUSTYBRAIN_INSPECTOR_TEST_PLAIN").unwrap());
+    let markdown = CitationId(std::env::var("RUSTYBRAIN_INSPECTOR_TEST_MARKDOWN").unwrap());
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            MySqlConnectOptions::new()
+                .socket(std::env::var_os("RUSTYBRAIN_MARIADB_TEST_SOCKET").unwrap())
+                .username("root")
+                .database(database.to_str().unwrap()),
+        )
+        .await
+        .unwrap();
+    let catalog = MariaDbCatalog::open(pool.clone(), &root).await.unwrap();
+    let library = LibraryId("finance".into());
+    let reader = caller("reader");
+
+    let (plain_anchor, plain_manifest) = catalog
+        .read_citation_manifest(&reader, &library, &plain)
+        .await
+        .unwrap();
+    let plain_manifest: PackageManifest = serde_json::from_slice(&plain_manifest).unwrap();
+    assert_eq!(plain_manifest.source_format, crate::SourceFormat::PlainText);
+    let run = &plain_manifest
+        .anchors
+        .iter()
+        .find(|anchor| anchor.id == plain_anchor)
+        .unwrap()
+        .runs[1];
+    assert_eq!((run.visible.start(), run.visible.end()), (1, 3));
+    assert_eq!((run.markdown.start(), run.markdown.end()), (2, 4));
+    assert_eq!((run.source.span().start(), run.source.span().end()), (1, 3));
+    let plain_text = "A\\!B\ncafé";
+    let selection = MarkdownByteSpan::new(3, 4, plain_text).unwrap();
+    assert_eq!(
+        catalog
+            .open_evidence(&reader, &library, &plain, Some(selection))
+            .await
+            .unwrap(),
+        [(
+            FragmentSource::Verbatim(
+                crate::SourceByteSpan::new(2, 3, PLAIN_INPUT.len() as u64).unwrap()
+            ),
+            b"B".to_vec()
+        )],
+    );
+    let generated = MarkdownByteSpan::new(1, 2, plain_text).unwrap();
+    assert!(
+        catalog
+            .open_evidence(&reader, &library, &plain, Some(generated))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let (entity_anchor, manifest) = catalog
+        .read_citation_manifest(&reader, &library, &markdown)
+        .await
+        .unwrap();
+    let manifest: PackageManifest = serde_json::from_slice(&manifest).unwrap();
+    let run = &manifest
+        .anchors
+        .iter()
+        .find(|anchor| anchor.id == entity_anchor)
+        .unwrap()
+        .runs[0];
+    assert_eq!((run.visible.start(), run.visible.end()), (2, 3));
+    let entity = run.markdown;
+    assert_eq!((entity.start(), entity.end()), (4, 9));
+    assert_eq!(
+        catalog
+            .open_evidence(&reader, &library, &markdown, Some(entity))
+            .await
+            .unwrap(),
+        [(
+            FragmentSource::Decoded(
+                crate::SourceByteSpan::new(4, 9, MARKDOWN_INPUT.len() as u64).unwrap()
+            ),
+            b"&#42;".to_vec()
+        )],
+    );
+    let owner = caller("owner");
+    catalog
+        .revoke_action(
+            &owner,
+            &library,
+            &reader.principal_id,
+            LibraryAction::ReadContent,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog
+            .open_evidence(&reader, &library, &plain, Some(selection))
+            .await,
+        Err(CatalogError::Unavailable)
+    ));
+    assert_eq!(
+        catalog
+            .open_evidence(&owner, &library, &plain, Some(selection))
+            .await
+            .unwrap()[0]
+            .1,
+        b"B"
+    );
+    pool.close().await;
+    println!("Verified both reopened selections");
+}

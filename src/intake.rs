@@ -14,29 +14,79 @@ use validation::ValidatingSink;
 
 const MAX_PROBE_BYTES: u64 = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Horizontal alignment recorded for a table column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TableAlignment {
+    Unspecified,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BlockKind {
     Paragraph,
-    Heading { level: u8 },
-    List { start: Option<u64> },
-    ListItem,
+    Heading {
+        level: u8,
+    },
+    List {
+        start: Option<u64>,
+        tight: bool,
+    },
+    ListItem {
+        checked: Option<bool>,
+    },
     Quote,
-    Code { language: Option<String> },
-    Table,
+    Code {
+        language: Option<String>,
+        meta: Option<String>,
+    },
+    Table {
+        alignments: Vec<TableAlignment>,
+    },
     TableHead,
     TableRow,
     TableCell,
     ThematicBreak,
     RawMarkup,
+    LinkDefinition {
+        identifier: String,
+        destination: String,
+        title: Option<String>,
+    },
+    FootnoteDefinition {
+        identifier: String,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockStart {
     pub id: BlockId,
     pub part_id: PartId,
     pub parent_id: Option<BlockId>,
     pub kind: BlockKind,
     pub source_start: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    Inline {
+        destination: String,
+        title: Option<String>,
+    },
+    Reference {
+        identifier: String,
+        definition: BlockId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineMarkup {
+    Emphasis,
+    Strong,
+    Strikethrough,
+    Link(LinkTarget),
+    Image(LinkTarget),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,9 +97,18 @@ pub enum InlineContent {
     HardBreak,
     /// Preserved source markup whose visible subranges are not mapped.
     OpaqueMarkdown(String),
+    /// Zero visible bytes with region evidence for the enclosing construct.
+    Open(InlineMarkup),
+    /// Zero visible bytes with the same region as the matching open marker.
+    Close,
+    /// The fragment cites the marker. The block ID cites the definition.
+    FootnoteReference {
+        identifier: String,
+        definition: BlockId,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FragmentSource {
     /// Visible bytes correspond one-to-one to source bytes.
     Verbatim(SourceByteSpan),
@@ -104,13 +163,19 @@ impl InlineFragment {
         };
         let start = markdown.len();
         for ch in text.chars() {
-            if ch.is_ascii_punctuation() {
-                markdown.push('\\');
-            }
-            markdown.push(ch);
+            append_literal_markdown_char(markdown, ch);
         }
         Some(start..markdown.len())
     }
+}
+
+pub(crate) fn append_literal_markdown_char(markdown: &mut String, ch: char) -> usize {
+    if ch.is_ascii_punctuation() {
+        markdown.push('\\');
+    }
+    let start = markdown.len();
+    markdown.push(ch);
+    start
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,7 +200,7 @@ pub struct ParseContext<'a> {
 }
 
 impl ParseContext<'_> {
-    fn check_cancelled(&self) -> Result<(), IntakeError> {
+    pub(crate) fn check_cancelled(&self) -> Result<(), IntakeError> {
         if (self.is_cancelled)() {
             return Err(IntakeError::Cancelled);
         }
@@ -144,14 +209,14 @@ impl ParseContext<'_> {
 }
 
 /// Completeness of the representation promised by the selected adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ParseStatus {
     Complete,
     Partial,
 }
 
 /// Source extent the adapter inspected, independent of representation status.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Coverage {
     FullyInspected,
     InspectedPrefix {
@@ -210,7 +275,7 @@ impl Coverage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
     pub part_id: Option<PartId>,
     pub code: DiagnosticCode,
@@ -220,7 +285,7 @@ pub struct Diagnostic {
 
 /// Result of parsing with a selected adapter. A partial result may have full
 /// inspection, for example when a link is preserved as opaque Markdown.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ParseReport {
     pub status: ParseStatus,
     pub coverage: Coverage,
@@ -281,6 +346,11 @@ pub trait DocumentAdapter {
 /// to the innermost block. Completed spans must fit within the revision and
 /// enclose their children and fragments. Heading levels are 1 through 6.
 ///
+/// Inline openings and closings are region-mapped, have zero visible bytes,
+/// and balance within a block. Reference identifiers are normalized by the
+/// adapter. Every reference resolves to the first matching definition of its
+/// kind in source order, including when the parse report is partial.
+///
 /// The caller stages sink writes until dispatch succeeds. It discards the
 /// attempt after cancellation, a sink failure, or a limit inside an open block.
 pub trait DocumentSink {
@@ -300,7 +370,10 @@ pub fn dispatch_intake(
     context.check_cancelled()?;
 
     let read_limit = revision.byte_len.min(context.max_input_bytes);
-    let mut prefix = vec![0; read_limit.min(MAX_PROBE_BYTES) as usize];
+    let prefix_len = read_limit
+        .min(MAX_PROBE_BYTES)
+        .min(context.max_buffered_text_bytes as u64) as usize;
+    let mut prefix = vec![0; prefix_len];
     input.read_exact(&mut prefix).map_err(IntakeError::Io)?;
     context.check_cancelled()?;
 
@@ -358,7 +431,7 @@ pub fn dispatch_intake(
     Ok(IntakeOutcome::Parsed { format, report })
 }
 
-fn hinted_format(probe: &SourceProbe<'_>) -> Option<SourceFormat> {
+pub(crate) fn hinted_format(probe: &SourceProbe<'_>) -> Option<SourceFormat> {
     if let Some(media_type) = probe.media_type_hint {
         let media_type = media_type.split(';').next().unwrap_or_default().trim();
         if media_type.eq_ignore_ascii_case("text/markdown")
@@ -378,6 +451,61 @@ fn hinted_format(probe: &SourceProbe<'_>) -> Option<SourceFormat> {
     } else {
         None
     }
+}
+
+pub(crate) fn read_utf8_source(
+    revision: &SourceRevision,
+    input: &mut dyn Read,
+    context: &ParseContext<'_>,
+    parser_limit: Option<(u64, &'static str)>,
+) -> Result<String, IntakeError> {
+    context.check_cancelled()?;
+    let limits = [
+        (context.max_input_bytes, "input bytes"),
+        (
+            context.max_buffered_text_bytes as u64,
+            "buffered text bytes",
+        ),
+    ];
+    for (limit, resource) in limits.into_iter().chain(parser_limit) {
+        if revision.byte_len > limit {
+            return Err(IntakeError::LimitExceeded { resource });
+        }
+    }
+
+    let mut bytes = vec![0; revision.byte_len as usize];
+    for chunk in bytes.chunks_mut(4096) {
+        context.check_cancelled()?;
+        input.read_exact(chunk).map_err(IntakeError::Io)?;
+    }
+    context.check_cancelled()?;
+    // The dispatcher gives a revision-bounded reader. Also check length
+    // when the adapter is called directly.
+    loop {
+        match input.read(&mut [0]) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(IntakeError::InvalidInput(
+                    "source stream exceeds its recorded length".into(),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                context.check_cancelled()?
+            }
+            Err(error) => return Err(IntakeError::Io(error)),
+        }
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| IntakeError::InvalidInput(error.utf8_error().to_string()))
+}
+
+pub(crate) fn line_ending_end(value: &str, start: usize) -> usize {
+    start
+        + if value[start..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        }
 }
 
 fn require_inspected_end(end: u64, read_bytes: u64) -> Result<(), IntakeError> {

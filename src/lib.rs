@@ -1,28 +1,40 @@
 //! Source metadata and event-driven document intake.
 
+mod catalog;
 mod intake;
+mod library;
+mod markdown_adapter;
+mod package;
+mod plain_text_adapter;
 
+pub use catalog::{AnchorId, CatalogError, MariaDbCatalog, RepresentationId, VerifiedPackage};
 pub use intake::{
     BlockKind, BlockStart, Coverage, Diagnostic, DocumentAdapter, DocumentSink, FragmentSource,
-    InlineContent, InlineFragment, IntakeEvent, IntakeOutcome, ParseContext, ParseReport,
-    ParseStatus, dispatch_intake,
+    InlineContent, InlineFragment, InlineMarkup, IntakeEvent, IntakeOutcome, LinkTarget,
+    ParseContext, ParseReport, ParseStatus, TableAlignment, dispatch_intake,
 };
+pub use library::{Caller, CitationId, LibraryAction, PrincipalId, WorkspaceId};
+pub use markdown_adapter::MarkdownAdapter;
+pub use package::{
+    MarkdownByteSpan, PackageAnchor, PackageBlock, PackageManifest, SelectionRun, VisibleByteSpan,
+};
+pub use plain_text_adapter::PlainTextAdapter;
 use std::{error::Error, fmt, io};
 
 /// The library that owns a source document.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct LibraryId(pub String);
 
 /// A document's identity within its library across revisions.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SourceId(pub String);
 
 /// A captured source version, independent of its content digest.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct RevisionId(pub String);
 
 /// Metadata for the exact bytes supplied to an adapter.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceRevision {
     pub library_id: LibraryId,
     pub source_id: SourceId,
@@ -34,10 +46,32 @@ pub struct SourceRevision {
 }
 
 /// A half-open range of bytes in a captured source revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct SourceByteSpan {
     start: u64,
     end: u64,
+}
+
+impl<'de> serde::Deserialize<'de> for SourceByteSpan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (start, end) = deserialize_ordered_range(deserializer)?;
+        Ok(Self { start, end })
+    }
+}
+
+pub(crate) fn deserialize_ordered_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(u64, u64), D::Error> {
+    #[derive(serde::Deserialize)]
+    struct Fields {
+        start: u64,
+        end: u64,
+    }
+    let Fields { start, end } = serde::Deserialize::deserialize(deserializer)?;
+    if start > end {
+        return Err(serde::de::Error::custom("byte range start exceeds its end"));
+    }
+    Ok((start, end))
 }
 
 impl SourceByteSpan {
@@ -56,22 +90,22 @@ impl SourceByteSpan {
 }
 
 /// A container such as a page or sheet, identified within one parse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PartId(pub u64);
 
 /// A container for related document blocks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Part {
     pub id: PartId,
     pub label: Option<String>,
 }
 
 /// A block identified within one parse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct BlockId(pub u64);
 
 /// A format recognized by the first intake adapters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SourceFormat {
     PlainText,
     Markdown,
@@ -86,7 +120,7 @@ pub struct SourceProbe<'a> {
 }
 
 /// Machine-readable reasons for intake diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DiagnosticCode {
     UnsupportedMarkup,
     BlockLimit,

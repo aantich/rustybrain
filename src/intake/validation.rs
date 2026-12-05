@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use super::{
     BlockKind, BlockStart, DocumentSink, FragmentSource, InlineContent, InlineFragment,
-    IntakeEvent, ParseContext,
+    InlineMarkup, IntakeEvent, LinkTarget, ParseContext,
 };
 use crate::{BlockId, IntakeError, PartId, SourceByteSpan};
 
@@ -14,6 +14,8 @@ pub(super) struct ValidatingSink<'a> {
     parts_seen: HashSet<PartId>,
     blocks_seen: HashSet<BlockId>,
     open_blocks: Vec<OpenBlock>,
+    links: ReferenceIndex,
+    footnotes: ReferenceIndex,
     farthest_closed_end: u64,
     failed: bool,
 }
@@ -22,6 +24,48 @@ struct OpenBlock {
     id: BlockId,
     start: u64,
     required_end: u64,
+    inline_regions: Vec<SourceByteSpan>,
+}
+
+#[derive(Default)]
+struct ReferenceIndex {
+    first_definitions: HashMap<String, (u64, BlockId)>,
+    uses: HashMap<BlockId, String>,
+}
+
+impl ReferenceIndex {
+    fn define(&mut self, identifier: &str, start: u64, id: BlockId) {
+        match self.first_definitions.entry(identifier.to_owned()) {
+            Entry::Vacant(entry) => {
+                entry.insert((start, id));
+            }
+            Entry::Occupied(mut entry) if start < entry.get().0 => {
+                entry.insert((start, id));
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    fn reference(&mut self, identifier: &str, definition: BlockId) -> Result<(), IntakeError> {
+        if let Some(previous) = self.uses.get(&definition) {
+            if previous != identifier {
+                return Err(invalid_event(
+                    "a definition ID has conflicting reference identifiers",
+                ));
+            }
+        } else {
+            self.uses.insert(definition, identifier.to_owned());
+        }
+        Ok(())
+    }
+
+    fn resolved(&self) -> bool {
+        self.uses.iter().all(|(id, identifier)| {
+            self.first_definitions
+                .get(identifier)
+                .is_some_and(|(_, first)| first == id)
+        })
+    }
 }
 
 impl<'a> ValidatingSink<'a> {
@@ -38,6 +82,8 @@ impl<'a> ValidatingSink<'a> {
             parts_seen: HashSet::new(),
             blocks_seen: HashSet::new(),
             open_blocks: Vec::new(),
+            links: ReferenceIndex::default(),
+            footnotes: ReferenceIndex::default(),
             farthest_closed_end: 0,
             failed: false,
         }
@@ -53,6 +99,11 @@ impl<'a> ValidatingSink<'a> {
         if self.farthest_closed_end > read_bytes {
             return Err(invalid_event(
                 "block extends past the bytes read from the source",
+            ));
+        }
+        if !self.links.resolved() || !self.footnotes.resolved() {
+            return Err(invalid_event(
+                "reference must resolve to the first matching definition of its kind",
             ));
         }
         Ok(())
@@ -89,6 +140,9 @@ impl<'a> ValidatingSink<'a> {
             return Err(invalid_event("block must belong to the active part"));
         }
         let parent = self.open_blocks.last();
+        if parent.is_some_and(|parent| !parent.inline_regions.is_empty()) {
+            return Err(invalid_event("cannot start a block inside inline markup"));
+        }
         if block.parent_id != parent.map(|parent| parent.id) {
             return Err(invalid_event(
                 "block parent must be the innermost open block",
@@ -110,10 +164,21 @@ impl<'a> ValidatingSink<'a> {
         if !self.blocks_seen.insert(block.id) {
             return Err(invalid_event("duplicate block ID"));
         }
+        match &block.kind {
+            BlockKind::LinkDefinition { identifier, .. } => {
+                self.links.define(identifier, block.source_start, block.id);
+            }
+            BlockKind::FootnoteDefinition { identifier } => {
+                self.footnotes
+                    .define(identifier, block.source_start, block.id);
+            }
+            _ => {}
+        }
         self.open_blocks.push(OpenBlock {
             id: block.id,
             start: block.source_start,
             required_end: block.source_start,
+            inline_regions: Vec::new(),
         });
         Ok(())
     }
@@ -129,6 +194,15 @@ impl<'a> ValidatingSink<'a> {
                 "inline fragment lies outside its source or block",
             ));
         }
+        if block
+            .inline_regions
+            .last()
+            .is_some_and(|region| span.start() < region.start() || span.end() > region.end())
+        {
+            return Err(invalid_event(
+                "inline fragment lies outside its enclosing markup",
+            ));
+        }
 
         let content_bytes = match &fragment.content {
             InlineContent::Text(text) | InlineContent::Code(text) => text.len(),
@@ -138,6 +212,41 @@ impl<'a> ValidatingSink<'a> {
                     return Err(invalid_event("opaque Markdown requires a region mapping"));
                 }
                 markdown.len()
+            }
+            InlineContent::Open(markup) => {
+                if !matches!(fragment.source, FragmentSource::Region(_)) {
+                    return Err(invalid_event("inline markup requires a region mapping"));
+                }
+                block.inline_regions.push(span);
+                if let InlineMarkup::Link(LinkTarget::Reference {
+                    identifier,
+                    definition,
+                })
+                | InlineMarkup::Image(LinkTarget::Reference {
+                    identifier,
+                    definition,
+                }) = markup
+                {
+                    self.links.reference(identifier, *definition)?;
+                }
+                0
+            }
+            InlineContent::Close => {
+                if !matches!(fragment.source, FragmentSource::Region(_))
+                    || block.inline_regions.pop() != Some(span)
+                {
+                    return Err(invalid_event(
+                        "inline close must match the open markup region",
+                    ));
+                }
+                0
+            }
+            InlineContent::FootnoteReference {
+                identifier,
+                definition,
+            } => {
+                self.footnotes.reference(identifier, *definition)?;
+                identifier.len()
             }
         };
         if content_bytes > self.context.max_buffered_text_bytes {
@@ -163,6 +272,9 @@ impl<'a> ValidatingSink<'a> {
             .last()
             .filter(|block| block.id == id)
             .ok_or_else(|| invalid_event("block end must close the innermost open block"))?;
+        if !block.inline_regions.is_empty() {
+            return Err(invalid_event("cannot end a block with open inline markup"));
+        }
         if SourceByteSpan::new(block.start, end, self.source_len).is_none()
             || end < block.required_end
         {

@@ -49,18 +49,32 @@ The dispatcher uses a bounded probe and replays its bytes before the remainder o
 
 The first sink accepts ordered part and block boundaries and inline content with source mappings. It validates nesting, heading levels, and completed source spans. Verbatim text maps byte for byte. A decoded unit such as `&#42;` maps to its entire source span. Opaque markup carries region precision. A successful partial import closes every part and block. The report distinguishes representation completeness from byte coverage and keeps diagnostic bytes and coverage ranges bounded. Unlisted ranges in a truncated coverage report are unknown. The caller stages sink writes until the stream is accepted. The package writer owns final serialization and sealing.
 
+### Markdown intake
+
+`MarkdownAdapter` handles UTF-8 CommonMark, GFM, and GitHub-style footnotes. It emits link and image labels between zero-width structural events, keeps raw HTML as opaque markup, and preserves duplicate definitions as source blocks. A reference points to the first matching definition of its kind in source order. The sink validates those links before accepting either a complete or a partial report. Text fragments carry exact byte ranges for verified literal text and escapes or entities. If the parser exposes only a flattened label and the adapter cannot verify its mapping, the citation uses the enclosing image region.
+
+The adapter checks both caller byte limits before buffering. It also caps Markdown input at 64 KiB and checks for more than 1,024 potential quote or list markers in one line's prefix before building the syntax tree. The prefix check is conservative and can also catch literal runs of those markers. In release builds with `markdown` 1.0.0 on Apple silicon, the 64 KiB dense-inline fixture used 42–50 MiB peak process RSS over three runs. A similarly sized dense GFM table used 142–145 MiB. Input size and peak process memory are separate budgets. The supported size is provisional until the parser is qualified for larger documents. Run the isolated fixture with `cargo test --release --test intake markdown_dense_inline_memory_fixture -- --ignored --exact --nocapture`.
+
+### Plain-text intake
+
+`PlainTextAdapter` reads UTF-8 within the caller's input and buffered-text budgets. Blank lines and lines of spaces or tabs separate paragraphs. An initial UTF-8 BOM is skipped with the original byte offsets preserved. Literal text carries verbatim evidence. Within a paragraph, LF carries verbatim break evidence, and CRLF and bare CR carry decoded break evidence for the exact original bytes. See the [plain-text intake tests](../tests/intake.rs).
+
 ## The document package
 
 | Component | Contract |
 | --- | --- |
-| `content.md` | Canonical readable text for one representation. UTF-8 with LF line endings. Rendered deterministically from the ordered blocks. |
-| `manifest.json` | Versioned root for identities, structure, locators, coverage, and Markdown ranges. Small packages can inline these records. Large packages reference indexed metadata segments. |
+| `original.bin` | The first package format retains the exact captured input at this fixed member path. The source revision records its length and SHA-256. |
+| `content.md` | Canonical readable text for one representation. Version 1 preserves existing Markdown syntax and normalizes line endings to LF. For plain text, it renders ordered paragraphs and escapes Markdown punctuation. |
+| `manifest.json` | Versioned root for identities, structure, locators, coverage, and Markdown ranges. The producing profile records the selected source format, adapter version, renderer version, and options fingerprint. Small packages can inline these records. Large packages reference indexed metadata segments. |
+| `seal` | The 32-byte SHA-256 of the persisted manifest. Files and seal are written into a staged directory before installation. The catalog registers the manifest digest and verified anchor IDs. |
 | Asset payloads | Retained images, page renders, crops, and other binary artifacts. The manifest references them by scoped handles. |
 | Structured payloads | Typed table grids and other data whose semantics exceed what Markdown can express. Small payloads can be inline. Large payloads use references with format, size, and checksum. |
 
 The package is a logical unit. A local inspector can write it as a directory. A deployment can store its components in MariaDB and file or object storage. Artifacts are staged, validated, and sealed together. The manifest records artifact hashes. The seal records the manifest hash outside the manifest itself. Consumers read only sealed packages. A package can expose a separately generated HTML or PDF preview using the same anchors.
 
-**Opening one citation has a bounded cost.** Given an anchor ID, the reader locates its metadata and fetches the excerpt bytes or retained crop directly. For large packages, index by anchor and part, and keep the root and individual reads bounded. The writer can flush completed segments while preserving global byte offsets into the logical `content.md`. Link independently fetched metadata and content segments to the seal through their hashes so the reader can verify a partial read. The index format and size cutoff can follow inspector measurements. Fetching an entire original for download or native viewing is a separate operation.
+The first local inspector uses `MariaDbCatalog::import_package` and `MariaDbCatalog::open_evidence`. Before returning evidence, the small-package verifier checks the original's length and digest, the Markdown digest, and the registered manifest digest. It replays the pinned producing profile to validate completed spans and selection runs. The inspector restart test replaces both original input files and checks the returned bytes and precision in a new process. [Inspector acceptance test](../src/catalog/tests.rs)
+
+**Bounded citation reads are the target for large packages.** Given an anchor ID, the reader will locate its metadata and fetch the excerpt bytes or retained crop directly. Index by anchor and part, and keep the root and individual reads bounded. The writer can flush completed segments while preserving global byte offsets into the logical `content.md`. Link independently fetched metadata and content segments to the seal through their hashes so the reader can verify a partial read. The index format and size cutoff can follow inspector measurements. Fetching an entire original for download or native viewing is a separate operation.
 
 Use CommonMark with the GFM table extension for small, rectangular previews. Emit text, headings, lists, quotations, fenced code, footnote labels, and relative asset references in a consistent style. Keep complex tables, chart data, formulas, and native locations in the manifest or structured payloads. A large table can render as a short labeled preview carrying a reference to its complete payload. Text extraction and rendering preserve content as evidence. Client renderers treat it as untrusted input and apply their link, image, and HTML policies. [CommonMark](https://spec.commonmark.org/0.31.2/) · [GFM tables](https://github.github.com/gfm/#tables-extension-)
 
@@ -85,9 +99,10 @@ Keep text that the adapter recovers distinct from OCR, inferred structure, model
 
 ## Source anchors and ranges
 
-Use independent address spaces for the normalized package and the original source.
+Use independent address spaces for visible text, serialized Markdown, and the original source.
 
-- **Markdown ranges** are half-open UTF-8 byte offsets into the exact sealed `content.md` bytes. The writer assigns them after escaping and rendering. Boundaries must be valid UTF-8 boundaries. A text block can record a finer map from spans in its Markdown content to original text fragments when the adapter supplies it. A serializer-added heading marker, table border, or image label carries its render context and has no verbatim source span.
+- **Markdown ranges** are half-open UTF-8 byte offsets into the exact sealed `content.md` bytes. The writer assigns them after escaping and rendering. Both writing and reopening validate bounds and UTF-8 character boundaries. A stored block carries its completed source and Markdown spans alongside its IDs and kind.
+- **Visible ranges** are half-open UTF-8 byte offsets in the block's visible text. Selection runs relate visible ranges and their emitted Markdown bytes to original evidence. Literal runs can merge while their mappings remain byte-for-byte. A decoded unit can map the visible text to its whole original span. Renderer-generated syntax occupies Markdown bytes outside selectable runs.
 - **Native locators** carry an explicit type, revision, part, and source-specific coordinates. A Google Docs text range may use UTF-16 code units. A DOCX text range can refer to a paragraph and an offset into its captured text. PDF polygons can refer to a page in a specified coordinate system. Spreadsheet locators identify a sheet and cell or range. Native coordinate units are stored explicitly and converted by the resolver. [Google Docs index units](https://developers.google.com/workspace/docs/api/concepts/structure) · [Web Annotation selectors](https://www.w3.org/TR/annotation-model/#selectors)
 
 | Locator | Minimum retained address |
@@ -102,6 +117,8 @@ Use independent address spaces for the normalized package and the original sourc
 For page or image anchors, use normalized top-left coordinates in the retained preview space and store its relation to the original page or pixels. For text anchors, keep a quote or original extracted fragment when possible. Each span-map entry relates a Markdown byte interval to one or more native fragments. An exact selection can cover several styled runs if the map verifies each fragment. A quote match must identify its occurrence within the recorded location. When a quote is ambiguous or a selection includes renderer-added punctuation, expose the mapped fragments and any unmapped portions. Open a verified enclosing region at its stated precision if available, otherwise return `unresolved`. Resolve citations only against their recorded revision and representation.
 
 A package-scoped evidence key identifies the library, source revision, representation, and anchor. Outside the service it can be an opaque ID. A resolver must check access to the source revision and any assets it opens. Stable source IDs survive renames when the connector can track them. Anchors stay valid within the retained revision and representation that created them.
+
+For plain source `A!B`, serialized Markdown `A\!B` has a generated backslash at bytes `1..2`. Its run for `!B` maps visible bytes `1..3` and Markdown bytes `2..4` to original bytes `1..3`. Selecting `B` at Markdown bytes `3..4` therefore reopens original bytes `2..3`. A selected `*` decoded from `&#42;` reopens the whole entity.
 
 ### Example of a reversible text citation
 

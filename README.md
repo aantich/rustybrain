@@ -35,7 +35,9 @@ The local app and server expose the same knowledge operations. A desktop app can
 
 [Document adapter and internal representation design](docs/document-representation.md) specifies the Markdown package, source anchors, and adapter interface used by intake.
 
-A library is the unit of isolation for documents, entities, facts, and search. A source item has a stable identity scoped to its library and connector. A revision records the exact input bytes or snapshot, its content hash, observed provider version when available, and processing status. Display paths and filenames can change independently of identity.
+A library owns its source material and every representation, index entry, vector, table, and fact derived from it. Each library has independent permissions, including when two libraries contain identical documents. The catalog enforces this boundary for reads, publication, and background work. [Library isolation and permissions](docs/library-isolation.md)
+
+A source item has a stable identity scoped to its library and connector. A revision records the exact input bytes or snapshot, its content hash, observed provider version when available, and processing status. Display paths and filenames can change independently of identity.
 
 Extract source anchors before chunking. Store a reference from each passage, fact observation, and table projection back to its anchors. The citation resolver uses the recorded revision and checks current access every time it opens evidence.
 
@@ -119,6 +121,8 @@ Keep CPU support as the baseline. The worker chooses a supported backend for bat
 Pin the embedding model revision, preprocessing, dimensions, and normalization in the index profile. Qualify CPU and accelerated output for retrieval compatibility before sharing an index. A different embedding model uses a separate profile and explicit reindex. Benchmark the first accelerated path on a representative corpus before extending GPU scheduling.
 
 ## Implementation sequence and acceptance
+
+The [implementation tracker](docs/implementation-status.md) records completed features and their acceptance tests.
 
 1. **Prove the evidence contract in the local inspector.** Use native and scanned text, a sparse workbook, a repeated image, and an ambiguous quote. Measure cold reads for a late citation and peak resources for sparse import. Interrupt a write and reopen the previous sealed package. See the [adapter fixtures and acceptance criteria](docs/document-representation.md#first-implementation-and-acceptance).
 2. **Deliver the local file-list workflow.** Search, calculate which regions missed plan, and trace explanations and assigned actions to evidence in a deck and meeting notes. Verify search hits and facts open the correct source. Replace a workbook between search and a pinned calculation. Pause its replacement with the table pending, then publish the table and facts concurrently. Check both historical pins and the final outputs. Exercise a partial subtotal and two parser generations racing on one revision. Change one caption in a deck and verify that unchanged embedding inputs reuse their vectors and all new hits resolve against the new representation.

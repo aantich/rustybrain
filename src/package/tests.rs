@@ -1,0 +1,150 @@
+use super::*;
+
+#[test]
+fn markdown_spans_require_utf8_boundaries_and_stay_within_the_text() {
+    let markdown = "é🦀!";
+    let span = MarkdownByteSpan::new(2, 6, markdown).expect("whole crab");
+    assert_eq!((span.start(), span.end()), (2, 6));
+    assert!(MarkdownByteSpan::new(7, 7, markdown).is_some());
+    for (start, end) in [(1, 2), (2, 5), (3, 3), (6, 2), (0, 8), (0, u64::MAX)] {
+        assert_eq!(MarkdownByteSpan::new(start, end, markdown), None);
+    }
+    let reversed = r#"{"start":6,"end":2}"#;
+    assert!(serde_json::from_str::<MarkdownByteSpan>(reversed).is_err());
+    assert!(serde_json::from_str::<VisibleByteSpan>(reversed).is_err());
+    assert!(serde_json::from_str::<SourceByteSpan>(reversed).is_err());
+}
+
+fn fixture_revision(filename: &str, original: &[u8]) -> SourceRevision {
+    SourceRevision {
+        library_id: crate::LibraryId("library".into()),
+        source_id: crate::SourceId("source".into()),
+        revision_id: crate::RevisionId("revision".into()),
+        filename: Some(filename.into()),
+        media_type_hint: None,
+        byte_len: original.len() as u64,
+        sha256: Sha256::digest(original).into(),
+    }
+}
+
+fn context() -> ParseContext<'static> {
+    ParseContext {
+        max_input_bytes: 65536,
+        max_blocks: 10000,
+        max_buffered_text_bytes: 65536,
+        max_diagnostics: 10,
+        max_diagnostic_bytes: 1024,
+        max_coverage_ranges: 10,
+        is_cancelled: &|| false,
+    }
+}
+
+#[test]
+fn package_seal_preserves_complex_markdown_and_refuses_a_changed_member() {
+    let source = include_bytes!("../../tests/fixtures/markdown/full.md");
+    let revision = fixture_revision("full.md", source);
+    let workspace = WorkspaceId("workspace".into());
+    let representation = RepresentationId("representation".into());
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let relative = Path::new("package");
+    let package = write_package(
+        &root,
+        relative,
+        &workspace,
+        &revision,
+        &representation,
+        source,
+        &context(),
+    )
+    .unwrap();
+    assert!(!package.anchor_ids().is_empty());
+    let metadata = fs::read(root.join(relative).join(MANIFEST)).unwrap();
+    let digest = Sha256::digest(metadata);
+    let (manifest, markdown, original) = read_package(&root, relative, &digest).unwrap();
+    assert_eq!(manifest.revision, revision);
+    assert_eq!(markdown.as_bytes(), source);
+    assert_eq!(original, source);
+    let region = manifest
+        .anchors
+        .iter()
+        .find(|anchor| matches!(anchor.source, FragmentSource::Region(_)) && anchor.runs.is_empty())
+        .expect("opaque region in the fixture");
+    let evidence = select(&manifest, &markdown, &original, region.id, None).unwrap();
+    assert!(matches!(
+        evidence.as_slice(),
+        [(FragmentSource::Region(_), _)]
+    ));
+
+    let mut changed_original = source.to_vec();
+    changed_original[0] ^= 1;
+    fs::write(root.join(relative).join(ORIGINAL), changed_original).unwrap();
+    assert!(read_package(&root, relative, &digest).is_err());
+    fs::write(root.join(relative).join(ORIGINAL), source).unwrap();
+    fs::write(root.join(relative).join(MARKDOWN), b"modified").unwrap();
+    assert!(read_package(&root, relative, &digest).is_err());
+}
+
+#[test]
+fn sealed_ranges_map_around_generated_punctuation() {
+    let source = "A!B\r\ncafé\r\n".as_bytes();
+    let revision = fixture_revision("plain.txt", source);
+    let (manifest, markdown) = build(
+        &WorkspaceId("workspace".into()),
+        &revision,
+        &RepresentationId("plain".into()),
+        source,
+        &context(),
+    )
+    .unwrap();
+    assert_eq!(markdown, "A\\!B\ncafé");
+    let anchor = &manifest.anchors[0];
+    let b = MarkdownByteSpan::new(3, 4, &markdown).unwrap();
+    assert_eq!(
+        select(&manifest, &markdown, source, anchor.id, Some(b)).unwrap(),
+        [(
+            FragmentSource::Verbatim(SourceByteSpan::new(2, 3, source.len() as u64).unwrap()),
+            b"B".to_vec()
+        )],
+    );
+    let generated = MarkdownByteSpan::new(1, 2, &markdown).unwrap();
+    assert!(
+        select(&manifest, &markdown, source, anchor.id, Some(generated))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        select(&manifest, &markdown, source, anchor.id, None).unwrap(),
+        [(anchor.source, b"A!B".to_vec())],
+    );
+}
+
+#[test]
+fn verifier_rejects_overlapping_selection_runs_even_with_a_matching_seal() {
+    let source = b"A!B";
+    let revision = fixture_revision("plain.txt", source);
+    let workspace = WorkspaceId("workspace".into());
+    let representation = RepresentationId("plain".into());
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let relative = Path::new("package");
+    write_package(
+        &root,
+        relative,
+        &workspace,
+        &revision,
+        &representation,
+        source,
+        &context(),
+    )
+    .unwrap();
+    let directory = root.join(relative);
+    let mut manifest: PackageManifest =
+        serde_json::from_slice(&fs::read(directory.join(MANIFEST)).unwrap()).unwrap();
+    manifest.anchors[0].runs[1].visible = manifest.anchors[0].runs[0].visible;
+    let metadata = serde_json::to_vec(&manifest).unwrap();
+    let digest = Sha256::digest(&metadata);
+    fs::write(directory.join(MANIFEST), metadata).unwrap();
+    fs::write(directory.join(SEAL), digest).unwrap();
+    assert!(read_package(&root, relative, &digest).is_err());
+}
