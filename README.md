@@ -107,3 +107,7 @@ Pin the embedding model revision, preprocessing, dimensions, and normalization i
 4. **Extend from measured demand.** Qualify one cloud connector, a domain-model editor, and one accelerated path. Consider specialized search, a graph engine, or a Datalog runtime when the workload makes their value measurable.
 
 Keep parser selection by format, the first connector, hardware packaging, and pilot performance targets open until the fixture tests and representative libraries provide data for those decisions.
+
+## License
+
+Rustybrain is licensed under the GNU Affero General Public License version 3 only (`AGPL-3.0-only`). See [LICENSE](LICENSE).
