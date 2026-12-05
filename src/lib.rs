@@ -1,6 +1,8 @@
 //! Source metadata and event-driven document intake.
 
 mod catalog;
+mod docx_adapter;
+mod evidence;
 mod intake;
 mod library;
 mod markdown_adapter;
@@ -8,6 +10,11 @@ mod package;
 mod plain_text_adapter;
 
 pub use catalog::{AnchorId, CatalogError, MariaDbCatalog, RepresentationId, VerifiedPackage};
+pub use docx_adapter::{
+    DocxAdapter, DocxBodyCoverage, DocxBodySpan, DocxCapability, DocxCoverage, DocxInline,
+    DocxLimits, DocxParagraph, DocxProjection, DocxProjectionVersion,
+};
+pub use evidence::{DocxParagraphByteSpan, DocxTextLocator, EvidenceLocation, ResolvedEvidence};
 pub use intake::{
     BlockKind, BlockStart, Coverage, Diagnostic, DocumentAdapter, DocumentSink, FragmentSource,
     InlineContent, InlineFragment, InlineMarkup, IntakeEvent, IntakeOutcome, LinkTarget,
@@ -104,11 +111,12 @@ pub struct Part {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct BlockId(pub u64);
 
-/// A format recognized by the first intake adapters.
+/// A format recognized at the intake boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SourceFormat {
     PlainText,
     Markdown,
+    Docx,
 }
 
 /// A bounded input prefix and optional hints used to select an adapter.

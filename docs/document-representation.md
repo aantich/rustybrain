@@ -120,6 +120,41 @@ A package-scoped evidence key identifies the library, source revision, represent
 
 For plain source `A!B`, serialized Markdown `A\!B` has a generated backslash at bytes `1..2`. Its run for `!B` maps visible bytes `1..3` and Markdown bytes `2..4` to original bytes `1..3`. Selecting `B` at Markdown bytes `3..4` therefore reopens original bytes `2..3`. A selected `*` decoded from `&#42;` reopens the whole entity.
 
+### DOCX locator and resolver
+
+The first DOCX milestone covers headings and body paragraphs. The locator carries the canonical OPC part name, a zero-based paragraph index, and a half-open UTF-8 byte range in that paragraph's reconstructed text. Resolve the main part through the package's internal office-document relationship. Count direct body paragraphs in XML order, including empty paragraphs and headings. The sealed package supplies the verified source revision for that address. [Rust evidence types](../src/evidence.rs) · [WordprocessingML structure](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document) · [Open Packaging Conventions](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/opc/open-packaging-conventions-overview)
+
+The adapter and resolver use the same versioned paragraph projection. Read supported runs in document order, decode the character data in each `w:t`, honor `xml:space`, and concatenate runs without adding separators. Project `w:tab` to a tab and text-wrapping breaks and carriage returns to LF. Formatting is carried separately for Markdown rendering. Record omissions in coverage when the projection encounters unsupported content. [WordprocessingML whitespace](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.texttype.space?view=openxml-3.0.1) · [WordprocessingML line breaks](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.break?view=openxml-3.0.1)
+
+The resolver checks current library access through the existing citation lookup and verifies the seal and retained DOCX digest. It opens the named archive member, walks to the recorded paragraph, and checks the stored range against the reconstructed paragraph's bounds and UTF-8 boundaries. It translates a Markdown selection using the sealed selection runs and returns fragments in selection order. Adjacent native ranges in the same paragraph merge when only formatting separates them. An omission between mapped pieces keeps them separate even if the projected ranges touch. A selection over generated formatting returns an empty list. An invalid native locator returns an error.
+
+The DOCX package uses a native locator and records its paragraph projection version. During resolution that version selects the reconstruction rules for the retained original. A later change to whitespace or break handling introduces a new projection version. For `DocxText` the resolved bytes are UTF-8 from the verified paragraph projection. For `SourceBytes` the bytes are slices of the retained original, including an entire encoded entity when the source precision is decoded. MariaDB binds citations to representation and anchor IDs. The reader dispatches by manifest version. The [frozen version 1 fixtures](../tests/fixtures/package-v1/README.md) exercise the same resolver entry point with sealed Markdown and plain text.
+
+#### DOCX adapter projection
+
+The import helper projects the main part into ordered paragraphs before the package writer renders Markdown. Each paragraph carries its index among direct body paragraphs, a paragraph or heading kind, its reconstructed UTF-8 text, and ordered inline items. Text items mark styled ranges. An omission holds a zero-width position in the paragraph so the package writer and resolver can preserve an evidence boundary even when the ranges on either side touch. Empty paragraphs keep their indexes. The projection carries the producing version, scoped coverage, completion status, and bounded diagnostics.
+
+The package import route selects DOCX before applying a whole-input UTF-8 decode. The captured archive uses the caller's input limit. Expanded XML has a separate cumulative byte limit, charged on actual output from decompression, including read-ahead and internal metadata reads. Projected text uses the caller's buffered-text limit. The retained paragraph limit counts empty paragraphs, and an independent inline-item limit counts text runs and omissions even when they carry few or zero bytes. Only the main document part and internal metadata required for projecting headings and text are read.
+
+The first scope uses regular and bold text, paragraph headings, tabs, and line breaks. Unsupported text-bearing structures report partial representation and establish an omission boundary at their position. For body-level coverage, count direct body elements in XML order, including tables. These are different from the paragraph indexes used by Word locators. Report inspected, skipped, or unknown half-open body-element ranges for the body-paragraph text capability in the main part. An inspected paragraph can still contain inline omissions. Bound the number of coverage ranges with `max_coverage_ranges` independently of diagnostic count and bytes. Unlisted ranges are unknown, including after coverage truncation. Keep `Diagnostic.source` empty when the adapter has only a native location.
+
+`DocxAdapter::project()` collects the bounded body projection. `project_paragraph()` checks the locator's part and UTF-8 range and stops after reconstructing the requested paragraph. Both call the same V1 reconstruction. The targeted call can finish within an expansion budget too small for full import. The retained archive may still be hashed in full for integrity. [Adapter implementation](../src/docx_adapter/parser.rs) · [Projection tests](../tests/docx_projection.rs)
+
+The native package writer will use the same Markdown and visible-text ranges as the v1 writer and persist Word locators for the source side of each selection mapping. Package acceptance runs both historical v1 packages and the new DOCX package through `resolve_evidence`.
+
+#### DOCX acceptance fixture
+
+The main part is `/word/document.xml`. Body paragraph 0 is a heading and paragraph 1 is empty. Body paragraph 2 reconstructs to `alpha beta | 🦀 | alpha beta!`. Its four runs contain `alpha beta | 🦀 | `, `alpha `, bold `beta`, and `!`. Mark the significant spaces in the fixture with `xml:space="preserve"`.
+
+| Expected evidence | Part | Paragraph index | UTF-8 byte range | Excerpt |
+| --- | --- | --- | --- | --- |
+| First occurrence | `/word/document.xml` | 2 | `0..10` | `alpha beta` |
+| Second occurrence across styles | `/word/document.xml` | 2 | `20..30` | `alpha beta` |
+
+The second occurrence starts at Unicode scalar index 17. Select it from the rendered Markdown, replace the input at its original path, and restart the inspector. Assert the part, paragraph index, byte range, and excerpt against the second row. Reopen the frozen Markdown and plain-text packages through the same reader and check their original excerpt bytes and precision. The inspector acceptance output is the Word location and excerpt from the retained DOCX.
+
+A second fixture places a body-level table between two paragraphs whose projected text is `alpha beta`. The coverage check expects body elements `0..1` and `2..3` inspected, and `1..2` skipped. The first paragraph splits `alpha ` and `beta` at a bold boundary, and the second inserts an unsupported text-bearing element at the same offset. After sealing and restart, a whole-phrase selection returns one exact range, `0..10`, in the first paragraph and two ordered fragments, `0..6` and `6..10`, in the second. A separate early-paragraph lookup fixture uses a long trailing body to show that resolution can finish within an expanded-byte budget that would reject a full projection.
+
 ### Example of a reversible text citation
 
 The adapter captures the paragraph `Owner: Finance.`. The writer emits the following `content.md`, with a newline after the last line.

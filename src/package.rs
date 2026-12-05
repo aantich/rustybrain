@@ -255,7 +255,6 @@ fn build(
     {
         return Err(invalid_package());
     }
-    let original_text = std::str::from_utf8(original).map_err(storage)?;
     let mut input = original;
     let mut events = Vec::new();
     let outcome = dispatch_intake(
@@ -272,7 +271,9 @@ fn build(
     let adapter_version = match format {
         SourceFormat::Markdown => "1+markdown-rs.1.0.0",
         SourceFormat::PlainText => "1",
+        SourceFormat::Docx => return Err(invalid_package()),
     };
+    let original_text = std::str::from_utf8(original).map_err(storage)?;
     let mut manifest = PackageManifest {
         schema_version: SCHEMA_VERSION,
         workspace_id: workspace_id.clone(),

@@ -442,12 +442,19 @@ pub(crate) fn hinted_format(probe: &SourceProbe<'_>) -> Option<SourceFormat> {
         if media_type.eq_ignore_ascii_case("text/plain") {
             return Some(SourceFormat::PlainText);
         }
+        if media_type.eq_ignore_ascii_case(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ) {
+            return Some(SourceFormat::Docx);
+        }
     }
     let extension = Path::new(probe.filename?).extension()?.to_str()?;
     if extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown") {
         Some(SourceFormat::Markdown)
     } else if extension.eq_ignore_ascii_case("txt") {
         Some(SourceFormat::PlainText)
+    } else if extension.eq_ignore_ascii_case("docx") {
+        Some(SourceFormat::Docx)
     } else {
         None
     }

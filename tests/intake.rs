@@ -271,6 +271,34 @@ fn plain_text_checks_the_input_before_emitting() {
 }
 
 #[test]
+fn docx_hints_reserve_the_input_for_a_native_adapter() {
+    // This prefix would match the generic plain-text probe without the DOCX hint.
+    let source = b"plain-looking prefix";
+    for (filename, media_type) in [
+        ("notes.DOCX", None),
+        (
+            "notes.txt",
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        ),
+    ] {
+        let mut revision = source_revision(source);
+        revision.filename = Some(filename.into());
+        revision.media_type_hint = media_type.map(str::to_owned);
+        let mut output = StagedEvents::default();
+        let outcome = dispatch_intake(
+            &[&PlainTextAdapter, &MarkdownAdapter],
+            &revision,
+            &mut source.as_slice(),
+            &context(),
+            &mut output,
+        )
+        .expect("intake with a DOCX hint");
+        assert_eq!(outcome, IntakeOutcome::Unsupported);
+        assert!(output.0.is_empty());
+    }
+}
+
+#[test]
 fn dispatcher_replays_the_probe_prefix_to_a_non_seekable_reader() {
     let mut source = vec![b'a'; 4500];
     source[..8].copy_from_slice(b"prefix!!");

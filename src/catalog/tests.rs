@@ -597,3 +597,110 @@ async fn package_inspector_restart_child() {
     pool.close().await;
     println!("Verified both reopened selections");
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable MariaDB server"]
+async fn mariadb_catalog_resolves_frozen_v1_packages() {
+    with_test_database(exercise_v1_resolver).await;
+}
+
+async fn exercise_v1_resolver(options: MySqlConnectOptions) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package-v1");
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/0001_catalog.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let catalog = MariaDbCatalog::open(pool.clone(), &root).await.unwrap();
+    let owner = Caller {
+        workspace_id: WorkspaceId("v1-workspace".into()),
+        principal_id: PrincipalId("owner".into()),
+    };
+    let library = LibraryId("library".into());
+    catalog.create_library(&owner, &library).await.unwrap();
+
+    let mut checks = Vec::new();
+    for (directory, anchor, range, expected, decoded) in [
+        ("plain-text", AnchorId(1), 3..4, &b"B"[..], false),
+        ("markdown", AnchorId(2), 4..9, &b"&#42;"[..], true),
+    ] {
+        let relative = Path::new(directory);
+        fs::create_dir(root.join(relative)).unwrap();
+        for member in ["original.bin", "content.md", "manifest.json", "seal"] {
+            fs::copy(
+                fixtures.join(relative).join(member),
+                root.join(relative).join(member),
+            )
+            .unwrap();
+        }
+        let digest: [u8; 32] = fs::read(root.join(relative).join("seal"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (manifest, markdown, original) =
+            crate::package::read_package(&root, relative, &digest).unwrap();
+        let citation_revision = manifest.revision.clone();
+        let representation = manifest.representation_id.clone();
+        let package = VerifiedPackage::new(manifest, relative.to_owned(), digest);
+        catalog.register_package(&owner, &package).await.unwrap();
+        let citation = catalog
+            .issue_citation(
+                &owner,
+                &library,
+                &citation_revision.source_id,
+                &citation_revision.revision_id,
+                &representation,
+                anchor,
+            )
+            .await
+            .unwrap();
+        let selection = MarkdownByteSpan::new(range.start, range.end, &markdown).unwrap();
+        let start = if decoded { 4 } else { 2 };
+        let span =
+            crate::SourceByteSpan::new(start, start + expected.len() as u64, original.len() as u64)
+                .unwrap();
+        let source = if decoded {
+            FragmentSource::Decoded(span)
+        } else {
+            FragmentSource::Verbatim(span)
+        };
+        checks.push((citation, selection, source, expected));
+    }
+
+    drop(catalog);
+    pool.close().await;
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let catalog = MariaDbCatalog::open(pool.clone(), &root).await.unwrap();
+    for (citation, selection, source, bytes) in &checks {
+        let resolved = catalog
+            .resolve_evidence(&owner, &library, citation, Some(*selection))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved,
+            [ResolvedEvidence {
+                location: EvidenceLocation::SourceBytes(*source),
+                bytes: bytes.to_vec()
+            }],
+        );
+    }
+    let generated = MarkdownByteSpan::new(1, 2, "A\\!B").unwrap();
+    assert!(
+        catalog
+            .resolve_evidence(&owner, &library, &checks[0].0, Some(generated))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    pool.close().await;
+}

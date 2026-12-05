@@ -1,6 +1,7 @@
 use crate::{
-    Caller, CitationId, FragmentSource, LibraryAction, LibraryId, MarkdownByteSpan,
-    PackageManifest, ParseContext, PrincipalId, RevisionId, SourceId, SourceRevision, WorkspaceId,
+    Caller, CitationId, EvidenceLocation, FragmentSource, LibraryAction, LibraryId,
+    MarkdownByteSpan, PackageManifest, ParseContext, PrincipalId, ResolvedEvidence, RevisionId,
+    SourceId, SourceRevision, WorkspaceId,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{MySql, MySqlPool, Transaction};
@@ -458,6 +459,26 @@ impl MariaDbCatalog {
         let evidence = crate::package::select(&manifest, &markdown, &original, anchor, selection)?;
         self.citation_location(caller, library, citation).await?;
         Ok(evidence)
+    }
+
+    /// Resolves a citation in selection order after checking the current grant.
+    /// Generated Markdown syntax contributes no evidence.
+    pub async fn resolve_evidence(
+        &self,
+        caller: &Caller,
+        library: &LibraryId,
+        citation: &CitationId,
+        selection: Option<MarkdownByteSpan>,
+    ) -> Result<Vec<ResolvedEvidence>, CatalogError> {
+        Ok(self
+            .open_evidence(caller, library, citation, selection)
+            .await?
+            .into_iter()
+            .map(|(source, bytes)| ResolvedEvidence {
+                location: EvidenceLocation::SourceBytes(source),
+                bytes,
+            })
+            .collect())
     }
 
     async fn citation_location(

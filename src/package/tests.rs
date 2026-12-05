@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn reader_reopens_published_v1_packages_without_rewriting_them() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/package-v1")
+        .canonicalize()
+        .unwrap();
+    for (directory, anchor, selection, expected, decoded) in [
+        ("plain-text", AnchorId(1), 3..4, &b"B"[..], false),
+        ("markdown", AnchorId(2), 4..9, &b"&#42;"[..], true),
+    ] {
+        let relative = Path::new(directory);
+        let seal = fs::read(root.join(relative).join(SEAL)).unwrap();
+        let (manifest, markdown, original) = read_package(&root, relative, &seal).unwrap();
+        assert_eq!(manifest.schema_version, 1);
+        let selection = MarkdownByteSpan::new(selection.start, selection.end, &markdown);
+        assert!(selection.is_some());
+        let evidence = select(&manifest, &markdown, &original, anchor, selection).unwrap();
+        let start = if decoded { 4 } else { 2 };
+        let span = SourceByteSpan::new(start, start + expected.len() as u64, original.len() as u64)
+            .unwrap();
+        let source = if decoded {
+            FragmentSource::Decoded(span)
+        } else {
+            FragmentSource::Verbatim(span)
+        };
+        assert_eq!(evidence, [(source, expected.to_vec())]);
+    }
+}
+
+#[test]
 fn markdown_spans_require_utf8_boundaries_and_stay_within_the_text() {
     let markdown = "é🦀!";
     let span = MarkdownByteSpan::new(2, 6, markdown).expect("whole crab");
