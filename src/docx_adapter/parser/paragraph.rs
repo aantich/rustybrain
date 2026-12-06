@@ -8,9 +8,10 @@ pub(super) fn reconstruct(
     paragraph: &mut DocxParagraph,
     remaining_text: &mut usize,
     remaining_inlines: &mut usize,
-) -> Result<(), IntakeError> {
+) -> Result<bool, IntakeError> {
     let mut style = None;
     let mut outline = None;
+    let mut has_named_character_style = false;
     loop {
         match event(reader, context)? {
             XmlEvent::StartElement { name, .. } if word(&name, "pPr") => {
@@ -19,7 +20,7 @@ pub(super) fn reconstruct(
             XmlEvent::StartElement {
                 name, attributes, ..
             } if word(&name, "r") => {
-                run(
+                has_named_character_style |= run(
                     reader,
                     context,
                     space(&attributes, preserve_space),
@@ -45,7 +46,7 @@ pub(super) fn reconstruct(
                 if let Some(level @ 0..=5) = level {
                     paragraph.kind = BlockKind::Heading { level: level + 1 };
                 }
-                return Ok(());
+                return Ok(has_named_character_style);
             }
             XmlEvent::Characters(text) if !text.trim_matches(xml_whitespace).is_empty() => {
                 omit(paragraph, remaining_inlines)?;
@@ -114,15 +115,18 @@ fn run(
     paragraph: &mut DocxParagraph,
     remaining_text: &mut usize,
     remaining_inlines: &mut usize,
-) -> Result<(), IntakeError> {
+) -> Result<bool, IntakeError> {
     let mut bold = false;
+    let mut has_named_character_style = false;
     loop {
         match event(reader, context)? {
             XmlEvent::StartElement {
                 name, attributes, ..
             } => {
                 if word(&name, "rPr") {
-                    bold = bold_property(reader, context)?;
+                    let (direct_bold, named_style) = run_properties(reader, context)?;
+                    bold = direct_bold;
+                    has_named_character_style |= named_style;
                     continue;
                 }
                 if word(&name, "t") {
@@ -150,7 +154,7 @@ fn run(
                 }
                 skip(reader, context)?;
             }
-            XmlEvent::EndElement { .. } => return Ok(()),
+            XmlEvent::EndElement { .. } => return Ok(has_named_character_style),
             XmlEvent::Characters(text) if !text.trim_matches(xml_whitespace).is_empty() => {
                 omit(paragraph, remaining_inlines)?;
             }
@@ -160,11 +164,12 @@ fn run(
     }
 }
 
-fn bold_property(
+fn run_properties(
     reader: &mut EventReader<impl Read>,
     context: &ParseContext<'_>,
-) -> Result<bool, IntakeError> {
+) -> Result<(bool, bool), IntakeError> {
     let mut bold = false;
+    let mut has_named_character_style = false;
     loop {
         match event(reader, context)? {
             XmlEvent::StartElement {
@@ -176,10 +181,12 @@ fn bold_property(
                         Some("0" | "false" | "off") => false,
                         _ => return Err(invalid("invalid DOCX bold property")),
                     };
+                } else if word(&name, "rStyle") {
+                    has_named_character_style = true;
                 }
                 skip(reader, context)?;
             }
-            XmlEvent::EndElement { .. } => return Ok(bold),
+            XmlEvent::EndElement { .. } => return Ok((bold, has_named_character_style)),
             XmlEvent::EndDocument => return Err(invalid("incomplete DOCX run properties")),
             _ => {}
         }

@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     error::Error,
     fs::{self, File},
     io::{self, Write},
@@ -202,37 +203,100 @@ pub(crate) fn read_package(
         return Err(invalid_package());
     }
     let manifest: PackageManifest = serde_json::from_slice(&metadata).map_err(storage)?;
-    if manifest.schema_version != SCHEMA_VERSION || manifest.renderer_version != RENDERER_VERSION {
-        return Err(invalid_package());
-    }
-
     let original = read_member(&directory, ORIGINAL)?;
     let markdown = String::from_utf8(read_member(&directory, MARKDOWN)?).map_err(storage)?;
-    if Sha256::digest(markdown.as_bytes()).as_slice() != manifest.markdown_sha256 {
+    if original.len() as u64 != manifest.revision.byte_len
+        || Sha256::digest(&original).as_slice() != manifest.revision.sha256
+        || Sha256::digest(markdown.as_bytes()).as_slice() != manifest.markdown_sha256
+    {
         return Err(invalid_package());
     }
-    // For the small-package format, replay the producing profile to check
-    // the stored structure, visible text and maps against the sealed bytes.
-    let context = ParseContext {
-        max_input_bytes: manifest.revision.byte_len,
-        max_buffered_text_bytes: original.len(),
-        max_blocks: manifest.blocks.len() as u64,
-        max_diagnostics: manifest.report.diagnostics.len(),
-        max_diagnostic_bytes: metadata.len(),
-        max_coverage_ranges: usize::MAX,
-        is_cancelled: &|| false,
-    };
-    let (verified, rendered) = build(
-        &manifest.workspace_id,
-        &manifest.revision,
-        &manifest.representation_id,
-        &original,
-        &context,
-    )?;
-    if rendered != markdown || verified != manifest {
-        return Err(invalid_package());
+    match manifest.schema_version {
+        1 => validate_v1_mapping(&manifest, &markdown, &original)?,
+        _ => return Err(invalid_package()),
     }
     Ok((manifest, markdown, original))
+}
+
+fn validate_v1_mapping(
+    manifest: &PackageManifest,
+    markdown: &str,
+    original: &[u8],
+) -> Result<(), CatalogError> {
+    let original = std::str::from_utf8(original).map_err(storage)?;
+    let parts: HashSet<_> = manifest.parts.iter().map(|part| part.id).collect();
+    if parts.len() != manifest.parts.len() {
+        return Err(invalid_package());
+    }
+    let mut blocks: HashMap<BlockId, &PackageBlock> = HashMap::new();
+    for block in &manifest.blocks {
+        if !parts.contains(&block.part_id)
+            || block.markdown.slice(markdown).is_none()
+            || slice_source(original, block.source).is_none()
+        {
+            return Err(invalid_package());
+        }
+        if let Some(parent_id) = block.parent_id {
+            let parent = blocks.get(&parent_id).ok_or_else(invalid_package)?;
+            if parent.part_id != block.part_id
+                || !contains_markdown(parent.markdown, block.markdown)
+                || !contains_source(parent.source, block.source)
+            {
+                return Err(invalid_package());
+            }
+        }
+        if blocks.insert(block.id, block).is_some() {
+            return Err(invalid_package());
+        }
+    }
+    let mut anchors = HashSet::new();
+    for anchor in &manifest.anchors {
+        let block = blocks.get(&anchor.block_id).ok_or_else(invalid_package)?;
+        if !anchors.insert(anchor.id)
+            || anchor.markdown.slice(markdown).is_none()
+            || slice_source(original, anchor.source.span()).is_none()
+            || !contains_markdown(block.markdown, anchor.markdown)
+            || !contains_source(block.source, anchor.source.span())
+        {
+            return Err(invalid_package());
+        }
+        // V1 stores visible coordinates without the visible string. The
+        // renderer verifies that string when sealing. The evidence reader
+        // needs the stored Markdown and source coordinates.
+        let mut previous_markdown = anchor.markdown.start();
+        let mut previous_visible = 0;
+        for run in &anchor.runs {
+            let source = slice_source(original, run.source.span()).ok_or_else(invalid_package)?;
+            let rendered = run.markdown.slice(markdown).ok_or_else(invalid_package)?;
+            if run.visible.start() < previous_visible
+                || run.visible.start() >= run.visible.end()
+                || run.markdown.start() < previous_markdown
+                || rendered.is_empty()
+                || !contains_markdown(anchor.markdown, run.markdown)
+                || !contains_source(anchor.source.span(), run.source.span())
+                || (matches!(run.source, FragmentSource::Verbatim(_))
+                    && (run.visible.end() - run.visible.start() != source.len() as u64
+                        || (source.len() == rendered.len() && source != rendered)))
+            {
+                return Err(invalid_package());
+            }
+            previous_markdown = run.markdown.end();
+            previous_visible = run.visible.end();
+        }
+    }
+    Ok(())
+}
+
+fn contains_markdown(outer: MarkdownByteSpan, inner: MarkdownByteSpan) -> bool {
+    outer.start() <= inner.start() && inner.end() <= outer.end()
+}
+
+fn contains_source(outer: SourceByteSpan, inner: SourceByteSpan) -> bool {
+    outer.start() <= inner.start() && inner.end() <= outer.end()
+}
+
+fn slice_source(original: &str, span: SourceByteSpan) -> Option<&str> {
+    original.get(usize::try_from(span.start()).ok()?..usize::try_from(span.end()).ok()?)
 }
 
 fn build(
@@ -315,11 +379,16 @@ pub(crate) fn select(
         .ok_or_else(invalid_package)?;
     let mut fragments: Vec<FragmentSource> = Vec::new();
     if let Some(selection) = selection {
-        if selection.slice(markdown).is_none()
-            || selection.start() < anchor.markdown.start()
-            || selection.end() > anchor.markdown.end()
-        {
+        if selection.slice(markdown).is_none() || !contains_markdown(anchor.markdown, selection) {
             return Err(invalid_package());
+        }
+        // V1 represents source-backed opaque markup (including a footnote
+        // use) by a region anchor without selectable child runs.
+        if selection.start() < selection.end()
+            && anchor.runs.is_empty()
+            && matches!(anchor.source, FragmentSource::Region(_))
+        {
+            fragments.push(anchor.source);
         }
         for run in &anchor.runs {
             let start = selection.start().max(run.markdown.start());

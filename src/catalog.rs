@@ -4,7 +4,7 @@ use crate::{
     SourceId, SourceRevision, WorkspaceId,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{MySql, MySqlPool, Transaction};
+use sqlx::{MySql, MySqlPool, QueryBuilder, Transaction};
 use std::{
     error::Error,
     fmt, io,
@@ -121,7 +121,7 @@ struct CitationBinding {
 }
 
 impl MariaDbCatalog {
-    /// Opens a catalog with the Rustybrain migration already applied.
+    /// Opens a catalog with the Rustybrain migrations already applied.
     /// The host configures the pool and its transport.
     pub async fn open(pool: MySqlPool, package_root: &Path) -> Result<Self, CatalogError> {
         let package_root = tokio::fs::canonicalize(package_root)
@@ -234,6 +234,16 @@ impl MariaDbCatalog {
         caller: &Caller,
         package: &VerifiedPackage,
     ) -> Result<(), CatalogError> {
+        self.register_package_checked(caller, package, || Ok(()))
+            .await
+    }
+
+    async fn register_package_checked(
+        &self,
+        caller: &Caller,
+        package: &VerifiedPackage,
+        check_cancelled: impl Fn() -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
         if caller.workspace_id != package.workspace_id {
             return Err(CatalogError::Unavailable);
         }
@@ -248,6 +258,16 @@ impl MariaDbCatalog {
             .to_str()
             .filter(|path| path.len() <= 1024)
             .ok_or(CatalogError::InvalidBinding)?;
+        check_cancelled()?;
+        self.check_maintainer(caller, &revision.library_id).await?;
+        check_cancelled()?;
+        self.read_manifest(relative_directory, &package.manifest_sha256)
+            .await?;
+        check_cancelled()?;
+        self.verify_legacy_revision(package, &check_cancelled)
+            .await?;
+        check_cancelled()?;
+
         let mut transaction = self.pool.begin().await.map_err(storage)?;
         require_action(
             &mut transaction,
@@ -256,8 +276,7 @@ impl MariaDbCatalog {
             LibraryAction::MaintainContent,
         )
         .await?;
-        self.read_manifest(relative_directory, &package.manifest_sha256)
-            .await?;
+        check_cancelled()?;
         let workspace = caller.workspace_id.0.as_bytes();
         let library = revision.library_id.0.as_bytes();
         let source = revision.source_id.0.as_bytes();
@@ -274,16 +293,37 @@ impl MariaDbCatalog {
         .await
         .map_err(storage)?;
         sqlx::query(
-            "INSERT INTO source_revisions (workspace_id, library_id, source_id, revision_id)
-                     VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE revision_id = VALUES(revision_id)",
+            "INSERT INTO source_revisions
+                 (workspace_id, library_id, source_id, revision_id, original_sha256, original_byte_len)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 original_sha256 = COALESCE(original_sha256, VALUES(original_sha256)),
+                 original_byte_len = COALESCE(original_byte_len, VALUES(original_byte_len))",
         )
         .bind(workspace)
         .bind(library)
         .bind(source)
         .bind(revision_id)
+        .bind(revision.sha256.as_slice())
+        .bind(revision.byte_len)
         .execute(&mut *transaction)
         .await
         .map_err(storage)?;
+        let (sha256, byte_len): (Vec<u8>, u64) = sqlx::query_as(
+            "SELECT original_sha256, original_byte_len FROM source_revisions
+             WHERE workspace_id = ? AND library_id = ? AND source_id = ? AND revision_id = ?
+             FOR UPDATE",
+        )
+        .bind(workspace)
+        .bind(library)
+        .bind(source)
+        .bind(revision_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(storage)?;
+        if sha256 != revision.sha256 || byte_len != revision.byte_len {
+            return Err(CatalogError::InvalidBinding);
+        }
         let inserted = sqlx::query(
             "INSERT INTO representations
                      (workspace_id, library_id, source_id, revision_id, representation_id,
@@ -321,23 +361,106 @@ impl MariaDbCatalog {
                 if existing.0 == package.manifest_sha256
                     && existing.1 == relative_directory.as_bytes()
                 {
+                    check_cancelled()?;
                     return transaction.commit().await.map_err(storage);
                 }
             }
             return Err(registration_error(error));
         }
-        for anchor in &package.anchor_ids {
-            sqlx::query("INSERT INTO representation_anchors
-                         (workspace_id, library_id, source_id, revision_id, representation_id, anchor_id)
-                         VALUES (?, ?, ?, ?, ?, ?)")
-                .bind(workspace).bind(library).bind(source).bind(revision_id).bind(representation)
-                .bind(anchor.0).execute(&mut *transaction).await.map_err(registration_error)?;
+        for batch in package.anchor_ids.chunks(256) {
+            check_cancelled()?;
+            let mut query = QueryBuilder::<MySql>::new(
+                "INSERT INTO representation_anchors
+                 (workspace_id, library_id, source_id, revision_id, representation_id, anchor_id) ",
+            );
+            query.push_values(batch, |mut row, anchor| {
+                row.push_bind(workspace)
+                    .push_bind(library)
+                    .push_bind(source)
+                    .push_bind(revision_id)
+                    .push_bind(representation)
+                    .push_bind(anchor.0);
+            });
+            query
+                .build()
+                .execute(&mut *transaction)
+                .await
+                .map_err(registration_error)?;
         }
+        check_cancelled()?;
         transaction.commit().await.map_err(storage)
+    }
+
+    // Only migration-0001 revisions need this check. Every registration made
+    // by the upgraded catalog pins the identity before inserting representations.
+    async fn verify_legacy_revision(
+        &self,
+        package: &VerifiedPackage,
+        check_cancelled: impl Fn() -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
+        let revision = &package.revision;
+        let registered: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT p.representation_id, p.package_relative_directory, p.manifest_sha256
+             FROM source_revisions s
+             JOIN representations p USING (workspace_id, library_id, source_id, revision_id)
+             WHERE s.workspace_id = ? AND s.library_id = ? AND s.source_id = ?
+               AND s.revision_id = ? AND s.original_sha256 IS NULL",
+        )
+        .bind(package.workspace_id.0.as_bytes())
+        .bind(revision.library_id.0.as_bytes())
+        .bind(revision.source_id.0.as_bytes())
+        .bind(revision.revision_id.0.as_bytes())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        for (representation, directory, digest) in registered {
+            check_cancelled()?;
+            let directory = String::from_utf8(directory).map_err(storage)?;
+            let root = self.package_root.clone();
+            let (previous, _, _) = tokio::task::spawn_blocking(move || {
+                crate::package::read_package(&root, Path::new(&directory), &digest)
+            })
+            .await
+            .map_err(storage)??;
+            if previous.workspace_id != package.workspace_id
+                || previous.revision.library_id != revision.library_id
+                || previous.revision.source_id != revision.source_id
+                || previous.revision.revision_id != revision.revision_id
+                || previous.representation_id.0.as_bytes() != representation
+                || previous.revision.sha256 != revision.sha256
+                || previous.revision.byte_len != revision.byte_len
+            {
+                return Err(CatalogError::InvalidBinding);
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_maintainer(
+        &self,
+        caller: &Caller,
+        library: &LibraryId,
+    ) -> Result<(), CatalogError> {
+        let granted: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM library_grants
+             WHERE workspace_id = ? AND library_id = ? AND principal_id = ? AND action = ?",
+        )
+        .bind(caller.workspace_id.0.as_bytes())
+        .bind(library.0.as_bytes())
+        .bind(caller.principal_id.0.as_bytes())
+        .bind(action_bytes(LibraryAction::MaintainContent))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        granted.map(|_| ()).ok_or(CatalogError::Unavailable)
     }
 
     /// Captures the supplied original and installs its sealed representation.
     /// The package directory is relative to this catalog's configured root.
+    /// Cancellation can abort registration until the transaction starts committing.
+    /// If registration is interrupted after installation, an identical retry
+    /// reuses the directory. Use a fresh directory for a corrected artifact.
+    /// Keep the original directory until its catalog references are known.
     pub async fn import_package(
         &self,
         caller: &Caller,
@@ -347,15 +470,12 @@ impl MariaDbCatalog {
         original: &[u8],
         context: &ParseContext<'_>,
     ) -> Result<VerifiedPackage, CatalogError> {
-        let mut transaction = self.pool.begin().await.map_err(storage)?;
-        require_action(
-            &mut transaction,
-            caller,
-            &revision.library_id,
-            LibraryAction::MaintainContent,
-        )
-        .await?;
-        transaction.commit().await.map_err(storage)?;
+        self.check_maintainer(caller, &revision.library_id).await?;
+        validate_ids(&[
+            &revision.source_id.0,
+            &revision.revision_id.0,
+            &representation.0,
+        ])?;
         let relative_directory = crate::package::scoped_package_path(
             &self.package_root,
             &caller.workspace_id,
@@ -371,8 +491,10 @@ impl MariaDbCatalog {
             original,
             context,
         )?;
-        context.check_cancelled().map_err(storage)?;
-        self.register_package(caller, &package).await?;
+        self.register_package_checked(caller, &package, || {
+            context.check_cancelled().map_err(storage)
+        })
+        .await?;
         Ok(package)
     }
 
@@ -429,10 +551,15 @@ impl MariaDbCatalog {
         library: &LibraryId,
         citation: &CitationId,
     ) -> Result<(AnchorId, Vec<u8>), CatalogError> {
-        let (anchor, relative_directory, digest) =
-            self.citation_location(caller, library, citation).await?;
-        let manifest = self.read_manifest(&relative_directory, &digest).await?;
-        Ok((anchor, manifest))
+        self.read_authorized(
+            caller,
+            library,
+            citation,
+            async |anchor, directory, digest| {
+                Ok((anchor, self.read_manifest(&directory, &digest).await?))
+            },
+        )
+        .await
     }
 
     /// Opens the original bytes for a whole anchor or a Markdown selection.
@@ -444,21 +571,29 @@ impl MariaDbCatalog {
         citation: &CitationId,
         selection: Option<MarkdownByteSpan>,
     ) -> Result<Vec<(FragmentSource, Vec<u8>)>, CatalogError> {
-        let (anchor, relative_directory, digest) =
-            self.citation_location(caller, library, citation).await?;
         let root = self.package_root.clone();
-        let (manifest, markdown, original) = tokio::task::spawn_blocking(move || {
-            crate::package::read_package(&root, Path::new(&relative_directory), &digest)
-        })
+        let workspace = caller.workspace_id.clone();
+        let owner_library = library.clone();
+        self.read_authorized(
+            caller,
+            library,
+            citation,
+            async move |anchor, directory, digest| {
+                tokio::task::spawn_blocking(move || {
+                    let (manifest, markdown, original) =
+                        crate::package::read_package(&root, Path::new(&directory), &digest)?;
+                    if manifest.revision.library_id != owner_library
+                        || manifest.workspace_id != workspace
+                    {
+                        return Err(CatalogError::Unavailable);
+                    }
+                    crate::package::select(&manifest, &markdown, &original, anchor, selection)
+                })
+                .await
+                .map_err(storage)?
+            },
+        )
         .await
-        .map_err(storage)??;
-        if &manifest.revision.library_id != library || manifest.workspace_id != caller.workspace_id
-        {
-            return Err(CatalogError::Unavailable);
-        }
-        let evidence = crate::package::select(&manifest, &markdown, &original, anchor, selection)?;
-        self.citation_location(caller, library, citation).await?;
-        Ok(evidence)
     }
 
     /// Resolves a citation in selection order after checking the current grant.
@@ -479,6 +614,19 @@ impl MariaDbCatalog {
                 bytes,
             })
             .collect())
+    }
+
+    async fn read_authorized<T>(
+        &self,
+        caller: &Caller,
+        library: &LibraryId,
+        citation: &CitationId,
+        read: impl AsyncFnOnce(AnchorId, String, Vec<u8>) -> Result<T, CatalogError>,
+    ) -> Result<T, CatalogError> {
+        let (anchor, directory, digest) = self.citation_location(caller, library, citation).await?;
+        let result = read(anchor, directory, digest).await;
+        self.citation_location(caller, library, citation).await?;
+        result
     }
 
     async fn citation_location(

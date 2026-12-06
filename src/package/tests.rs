@@ -149,6 +149,55 @@ fn sealed_ranges_map_around_generated_punctuation() {
 }
 
 #[test]
+fn v1_reader_selects_a_sealed_footnote_region_without_the_producing_profile() {
+    let original = b"Note[^x].\n\n[^x]: Detail\n";
+    let revision = fixture_revision("footnote.md", original);
+    let workspace = WorkspaceId("workspace".into());
+    let representation = RepresentationId("footnote".into());
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let relative = Path::new("package");
+    write_package(
+        &root,
+        relative,
+        &workspace,
+        &revision,
+        &representation,
+        original,
+        &context(),
+    )
+    .unwrap();
+
+    let directory = root.join(relative);
+    let mut manifest: PackageManifest =
+        serde_json::from_slice(&fs::read(directory.join(MANIFEST)).unwrap()).unwrap();
+    manifest.adapter_version = "retired adapter".into();
+    manifest.renderer_version = "retired renderer".into();
+    let metadata = serde_json::to_vec(&manifest).unwrap();
+    let digest = Sha256::digest(&metadata);
+    fs::write(directory.join(MANIFEST), metadata).unwrap();
+    fs::write(directory.join(SEAL), digest).unwrap();
+
+    let (manifest, markdown, original) = read_package(&root, relative, &digest).unwrap();
+    let marker = manifest
+        .anchors
+        .iter()
+        .find(|anchor| anchor.markdown.slice(&markdown) == Some("[^x]") && anchor.runs.is_empty())
+        .unwrap();
+    let region = SourceByteSpan::new(4, 8, original.len() as u64).unwrap();
+    for selection in [
+        None,
+        Some(marker.markdown),
+        MarkdownByteSpan::new(6, 7, &markdown),
+    ] {
+        assert_eq!(
+            select(&manifest, &markdown, &original, marker.id, selection).unwrap(),
+            [(FragmentSource::Region(region), b"[^x]".to_vec())],
+        );
+    }
+}
+
+#[test]
 fn verifier_rejects_overlapping_selection_runs_even_with_a_matching_seal() {
     let source = b"A!B";
     let revision = fixture_revision("plain.txt", source);

@@ -367,8 +367,36 @@ fn docx_budget_charges_expansion_across_metadata_and_main_part() {
             resource: "DOCX expanded XML bytes"
         }),
     ));
-    limits.max_expanded_xml_bytes = expanded + 1;
-    DocxAdapter
-        .project(&original, VERSION, &context(), &limits)
+    for budget in [expanded, expanded + 1] {
+        limits.max_expanded_xml_bytes = budget;
+        DocxAdapter
+            .project(&original, VERSION, &context(), &limits)
+            .unwrap();
+    }
+}
+
+#[test]
+fn docx_reports_unprojected_named_character_formatting_without_omitting_text() {
+    let styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:style w:type="character" w:styleId="Strong"><w:rPr><w:b/></w:rPr></w:style>
+    </w:styles>"#;
+    let original = docx(
+        r#"<w:p><w:r><w:rPr><w:rStyle w:val="Strong"/></w:rPr><w:t>alpha</w:t></w:r>
+        <w:r><w:t xml:space="preserve"> beta</w:t></w:r></w:p>"#,
+        Some(styles),
+    );
+    let projection = DocxAdapter
+        .project(&original, VERSION, &context(), &limits())
         .unwrap();
+    assert_eq!(projection.status, ParseStatus::Partial);
+    assert_eq!(projection.paragraphs[0].text, "alpha beta");
+    assert!(
+        projection.paragraphs[0]
+            .inlines
+            .iter()
+            .all(|item| matches!(item, DocxInline::Text { bold: false, .. }))
+    );
+    assert!(projection.diagnostics.iter().any(|diagnostic| {
+        diagnostic.message.contains("named character formatting") && diagnostic.source.is_none()
+    }));
 }

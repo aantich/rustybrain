@@ -5,7 +5,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MIGRATION: &str = include_str!("../migrations/0001_catalog.sql");
+const MIGRATIONS: &str = concat!(
+    include_str!("../migrations/0001_catalog.sql"),
+    "\n",
+    include_str!("../migrations/0002_source_revision_identity.sql"),
+);
 
 fn sql(database: Option<&str>, statements: &str) -> Output {
     let socket = std::env::var_os("RUSTYBRAIN_MARIADB_TEST_SOCKET")
@@ -85,14 +89,14 @@ fn mariadb_catalog_enforces_ownership_history_and_revocation() {
 }
 
 fn exercise_catalog(database: &str) {
-    succeeded(sql(Some(database), MIGRATION));
+    succeeded(sql(Some(database), MIGRATIONS));
     succeeded(sql(
         Some(database),
         "INSERT INTO libraries VALUES ('work', 'finance'), ('work', 'sales');
          INSERT INTO sources VALUES ('work', 'finance', 'shared-file'), ('work', 'sales', 'shared-file');
          INSERT INTO source_revisions VALUES
-            ('work', 'finance', 'shared-file', 'r1'),
-            ('work', 'sales', 'shared-file', 'r1');
+            ('work', 'finance', 'shared-file', 'r1', UNHEX(REPEAT('11', 32)), 10),
+            ('work', 'sales', 'shared-file', 'r1', UNHEX(REPEAT('11', 32)), 10);
          INSERT INTO representations VALUES
             ('work', 'finance', 'shared-file', 'r1', 'finance-rep', UNHEX(REPEAT('aa', 32)), 'finance/first'),
             ('work', 'sales', 'shared-file', 'r1', 'sales-rep', UNHEX(REPEAT('bb', 32)), 'sales/first');
@@ -144,6 +148,42 @@ fn exercise_catalog(database: &str) {
         1644,
     );
 
+    succeeded(sql(
+        Some(database),
+        "INSERT INTO source_revisions VALUES ('work', 'finance', 'shared-file', 'legacy', NULL, NULL);
+         UPDATE source_revisions SET original_sha256 = UNHEX(REPEAT('33', 32)), original_byte_len = 30
+             WHERE library_id = 'finance' AND revision_id = 'legacy';
+         INSERT INTO source_revisions VALUES
+             ('work', 'finance', 'shared-file', 'legacy', UNHEX(REPEAT('33', 32)), 30)
+             ON DUPLICATE KEY UPDATE original_sha256 = VALUES(original_sha256),
+                                     original_byte_len = VALUES(original_byte_len);",
+    ));
+    for attempted_update in [
+        "original_sha256 = UNHEX(REPEAT('44', 32))",
+        "original_byte_len = 31",
+        "original_sha256 = UNHEX(REPEAT('44', 32)), original_byte_len = 31",
+        "original_sha256 = NULL, original_byte_len = NULL",
+    ] {
+        rejected(
+            sql(
+                Some(database),
+                &format!(
+                    "UPDATE source_revisions SET {attempted_update}
+                     WHERE library_id = 'finance' AND revision_id = 'legacy';"
+                ),
+            ),
+            1644,
+        );
+    }
+    assert_eq!(
+        succeeded(sql(
+            Some(database),
+            "SELECT LOWER(HEX(original_sha256)), original_byte_len FROM source_revisions
+             WHERE library_id = 'finance' AND revision_id = 'legacy';",
+        )),
+        format!("{}\t30\n", "33".repeat(32)),
+    );
+
     let original = format!("r1\tfinance-rep\t1\t{}\n", "aa".repeat(32));
     assert_eq!(
         resolve(database, "finance", "reader", "finance-citation"),
@@ -159,7 +199,8 @@ fn exercise_catalog(database: &str) {
 
     succeeded(sql(
         Some(database),
-        "INSERT INTO source_revisions VALUES ('work', 'finance', 'shared-file', 'r2');
+        "INSERT INTO source_revisions VALUES
+            ('work', 'finance', 'shared-file', 'r2', UNHEX(REPEAT('22', 32)), 20);
          INSERT INTO representations VALUES
             ('work', 'finance', 'shared-file', 'r2', 'finance-new', UNHEX(REPEAT('cc', 32)), 'finance/second');
          INSERT INTO representation_anchors VALUES ('work', 'finance', 'shared-file', 'r2', 'finance-new', 1);

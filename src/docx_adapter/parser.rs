@@ -44,6 +44,10 @@ impl<R: Read> Read for Expanded<'_, R> {
             return Ok(0);
         }
         if *self.remaining == 0 {
+            // Probe EOF without delivering an XML byte past the budget.
+            if self.reader.read(&mut [0])? == 0 {
+                return Ok(0);
+            }
             return Err(io::Error::other(IntakeError::LimitExceeded {
                 resource: EXPANDED_LIMIT,
             }));
@@ -115,7 +119,7 @@ pub(super) fn project(
                             text: String::new(),
                             inlines: Vec::new(),
                         };
-                        paragraph::reconstruct(
+                        let has_named_character_style = paragraph::reconstruct(
                             &mut reader,
                             context,
                             &styles,
@@ -136,6 +140,12 @@ pub(super) fn project(
                         {
                             projection.partial(
                                 format!("DOCX paragraph {paragraph_index} contains omitted inline content"),
+                                context, &mut remaining_diagnostics,
+                            );
+                        }
+                        if has_named_character_style {
+                            projection.partial(
+                                format!("DOCX paragraph {paragraph_index} contains named character formatting outside this projection"),
                                 context, &mut remaining_diagnostics,
                             );
                         }

@@ -1,14 +1,34 @@
 use super::*;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use std::{
+    cell::Cell,
     fs,
     future::Future,
     panic, process,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 static TEST_DATABASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_catalog.sql");
+const REVISION_IDENTITY_MIGRATION: &str =
+    include_str!("../../migrations/0002_source_revision_identity.sql");
+
+async fn migrate(pool: &MySqlPool) {
+    sqlx::raw_sql(INITIAL_SCHEMA).execute(pool).await.unwrap();
+    migrate_revision_identity(pool).await;
+}
+
+async fn migrate_revision_identity(pool: &MySqlPool) {
+    // DELIMITER belongs to the MariaDB client, so send the trigger body as
+    // one statement when applying the same migration through SQLx.
+    let (columns, trigger) = REVISION_IDENTITY_MIGRATION
+        .split_once("\nDELIMITER //\n")
+        .unwrap();
+    let trigger = trigger.trim_end().strip_suffix("//\nDELIMITER ;").unwrap();
+    sqlx::raw_sql(columns).execute(pool).await.unwrap();
+    sqlx::raw_sql(trigger).execute(pool).await.unwrap();
+}
 
 #[tokio::test]
 #[ignore = "requires a disposable MariaDB server"]
@@ -60,10 +80,7 @@ async fn exercise_catalog(options: MySqlConnectOptions) {
         .connect_with(options.clone())
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("../../migrations/0001_catalog.sql"))
-        .execute(&pool)
-        .await
-        .expect("apply production migration");
+    migrate(&pool).await;
 
     let catalog = MariaDbCatalog::open(pool.clone(), root.path())
         .await
@@ -138,6 +155,52 @@ async fn exercise_catalog(options: MySqlConnectOptions) {
         .register_package(&owner, &sales_package)
         .await
         .unwrap();
+    let mut reprocessed = fixture(
+        root.path(),
+        &finance,
+        "r1",
+        "finance-reprocessed",
+        identical_input,
+        br#"{"fixture":"Finance reparsed"}"#,
+    );
+    reprocessed.anchor_ids = (1..=600).map(AnchorId).collect();
+    catalog
+        .register_package(&owner, &reprocessed)
+        .await
+        .unwrap();
+    catalog
+        .register_package(&owner, &reprocessed)
+        .await
+        .unwrap();
+    let anchor_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM representation_anchors WHERE representation_id = 'finance-reprocessed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(anchor_count, 600);
+    let conflicting = fixture(
+        root.path(),
+        &finance,
+        "r1",
+        "finance-conflicting",
+        b"> A &#43; B\n",
+        br#"{"fixture":"Finance conflicting revision"}"#,
+    );
+    assert_eq!(
+        conflicting.revision.byte_len,
+        finance_package.revision.byte_len
+    );
+    assert!(matches!(
+        catalog.register_package(&owner, &conflicting).await,
+        Err(CatalogError::InvalidBinding)
+    ));
+    let mut wrong_length = reprocessed;
+    wrong_length.revision.byte_len += 1;
+    assert!(matches!(
+        catalog.register_package(&owner, &wrong_length).await,
+        Err(CatalogError::InvalidBinding)
+    ));
 
     let anchor = AnchorId(1);
     let source = &finance_package.revision.source_id;
@@ -253,15 +316,31 @@ async fn exercise_catalog(options: MySqlConnectOptions) {
             .unwrap(),
         (anchor, replacement_manifest.to_vec()),
     );
-    catalog
-        .revoke_action(
-            &owner,
+    // The delivery hook runs after the first lookup, then commits revocation
+    // before returning its payload to the common authorization path.
+    let revoked_during_read = catalog
+        .read_authorized(
+            &reader,
             &finance,
-            &reader.principal_id,
-            LibraryAction::ReadContent,
+            &finance_citation,
+            async |anchor, directory, digest| {
+                let manifest = catalog.read_manifest(&directory, &digest).await?;
+                catalog
+                    .revoke_action(
+                        &owner,
+                        &finance,
+                        &reader.principal_id,
+                        LibraryAction::ReadContent,
+                    )
+                    .await?;
+                Ok((anchor, manifest))
+            },
         )
-        .await
-        .unwrap();
+        .await;
+    assert!(matches!(
+        revoked_during_read,
+        Err(CatalogError::Unavailable)
+    ));
     assert!(matches!(
         catalog
             .read_citation_manifest(&reader, &finance, &finance_citation)
@@ -347,6 +426,247 @@ const MARKDOWN_INPUT: &[u8] = b"> A &#42; B\n";
 
 #[tokio::test]
 #[ignore = "requires a disposable MariaDB server"]
+async fn mariadb_catalog_rolls_back_an_import_cancelled_while_waiting_for_its_grant_lock() {
+    with_test_database(exercise_cancelled_registration).await;
+}
+
+async fn exercise_cancelled_registration(options: MySqlConnectOptions) {
+    let root = tempfile::tempdir().unwrap();
+    let pool = MySqlPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await
+        .unwrap();
+    migrate(&pool).await;
+    let catalog = MariaDbCatalog::open(pool.clone(), root.path())
+        .await
+        .unwrap();
+    let owner = caller("owner");
+    let library = LibraryId("locked".into());
+    catalog.create_library(&owner, &library).await.unwrap();
+
+    let original = b"March: 10";
+    let revision = SourceRevision {
+        library_id: library.clone(),
+        source_id: SourceId("document".into()),
+        revision_id: RevisionId("first".into()),
+        filename: Some("text.txt".into()),
+        media_type_hint: None,
+        byte_len: original.len() as u64,
+        sha256: Sha256::digest(original).into(),
+    };
+    let representation = RepresentationId("text".into());
+    let relative = Path::new("document");
+    let cancelled = Cell::new(false);
+    let context = ParseContext {
+        max_input_bytes: 4096,
+        max_buffered_text_bytes: 4096,
+        max_blocks: 20,
+        max_diagnostics: 10,
+        max_diagnostic_bytes: 1024,
+        max_coverage_ranges: 10,
+        is_cancelled: &|| cancelled.get(),
+    };
+
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    require_action(
+        &mut blocker,
+        &owner,
+        &library,
+        LibraryAction::MaintainContent,
+    )
+    .await
+    .unwrap();
+    let import = catalog.import_package(
+        &owner,
+        &revision,
+        &representation,
+        relative,
+        original,
+        &context,
+    );
+    let cancel_when_blocked = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiters: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.INNODB_LOCK_WAITS w
+                     JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id
+                     WHERE b.trx_mysql_thread_id = ?",
+                )
+                .bind(blocker_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiters > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("registration should wait on the held grant lock");
+        cancelled.set(true);
+        blocker.rollback().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(import, cancel_when_blocked);
+    let error = result.err().expect("cancelled import returned success");
+    assert!(matches!(
+        error
+            .source()
+            .and_then(|error| error.downcast_ref::<crate::IntakeError>()),
+        Some(crate::IntakeError::Cancelled)
+    ));
+
+    let rows: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sources), (SELECT COUNT(*) FROM source_revisions),
+                (SELECT COUNT(*) FROM representations), (SELECT COUNT(*) FROM representation_anchors)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, (0, 0, 0, 0));
+    cancelled.set(false);
+    catalog
+        .import_package(
+            &owner,
+            &revision,
+            &representation,
+            relative,
+            original,
+            &context,
+        )
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable MariaDB server"]
+async fn mariadb_catalog_recovers_an_import_cancelled_after_installation() {
+    with_test_database(exercise_interrupted_import).await;
+}
+
+async fn exercise_interrupted_import(options: MySqlConnectOptions) {
+    let root = tempfile::tempdir().unwrap();
+    let pool = MySqlPoolOptions::new().connect_with(options).await.unwrap();
+    migrate(&pool).await;
+    let catalog = MariaDbCatalog::open(pool.clone(), root.path())
+        .await
+        .unwrap();
+    let owner = caller("owner");
+    let library = LibraryId("recovery".into());
+    catalog.create_library(&owner, &library).await.unwrap();
+
+    let original: &[u8] = b"March: 10";
+    for (name, corrected) in [("identical", false), ("corrected", true)] {
+        let relative = Path::new(name);
+        let installed = crate::package::scoped_package_path(
+            &catalog.package_root,
+            &owner.workspace_id,
+            &library,
+            relative,
+        )
+        .unwrap();
+        let is_cancelled = || catalog.package_root.join(&installed).is_dir();
+        let mut revision = SourceRevision {
+            library_id: library.clone(),
+            source_id: SourceId(name.into()),
+            revision_id: RevisionId("original".into()),
+            filename: Some("text.txt".into()),
+            media_type_hint: None,
+            byte_len: original.len() as u64,
+            sha256: Sha256::digest(original).into(),
+        };
+        let representation = RepresentationId("text".into());
+        let context = ParseContext {
+            max_input_bytes: 4096,
+            max_buffered_text_bytes: 4096,
+            max_blocks: 20,
+            max_diagnostics: 10,
+            max_diagnostic_bytes: 1024,
+            max_coverage_ranges: 10,
+            is_cancelled: &is_cancelled,
+        };
+        let error = catalog
+            .import_package(
+                &owner,
+                &revision,
+                &representation,
+                relative,
+                original,
+                &context,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|error| error.downcast_ref::<crate::IntakeError>()),
+            Some(crate::IntakeError::Cancelled)
+        ));
+        assert!(is_cancelled());
+        assert!(matches!(
+            catalog
+                .issue_citation(
+                    &owner,
+                    &library,
+                    &revision.source_id,
+                    &revision.revision_id,
+                    &representation,
+                    AnchorId(1),
+                )
+                .await,
+            Err(CatalogError::InvalidBinding)
+        ));
+
+        let (retry_path, retry_original) = if corrected {
+            (Path::new("corrected-retry"), &b"March: 20"[..])
+        } else {
+            (relative, original)
+        };
+        revision.sha256 = Sha256::digest(retry_original).into();
+        let retry_context = ParseContext {
+            is_cancelled: &|| false,
+            ..context
+        };
+        let package = catalog
+            .import_package(
+                &owner,
+                &revision,
+                &representation,
+                retry_path,
+                retry_original,
+                &retry_context,
+            )
+            .await
+            .unwrap();
+        let citation = catalog
+            .issue_citation(
+                &owner,
+                &library,
+                &revision.source_id,
+                &revision.revision_id,
+                &representation,
+                package.anchor_ids()[0],
+            )
+            .await
+            .unwrap();
+        let evidence = catalog
+            .open_evidence(&owner, &library, &citation, None)
+            .await
+            .unwrap();
+        assert_eq!(evidence[0].1, retry_original);
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable MariaDB server"]
 async fn mariadb_catalog_package_round_trip_survives_inspector_restart() {
     with_test_database(exercise_package_restart).await;
 }
@@ -360,10 +680,7 @@ async fn exercise_package_restart(options: MySqlConnectOptions) {
         .connect_with(options.clone())
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("../../migrations/0001_catalog.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    migrate(&pool).await;
     let catalog = MariaDbCatalog::open(pool.clone(), &root).await.unwrap();
     let library = LibraryId("finance".into());
     let owner = caller("owner");
@@ -613,10 +930,7 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
         .connect_with(options.clone())
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!("../../migrations/0001_catalog.sql"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(INITIAL_SCHEMA).execute(&pool).await.unwrap();
     let catalog = MariaDbCatalog::open(pool.clone(), &root).await.unwrap();
     let owner = Caller {
         workspace_id: WorkspaceId("v1-workspace".into()),
@@ -626,6 +940,7 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
     catalog.create_library(&owner, &library).await.unwrap();
 
     let mut checks = Vec::new();
+    let mut legacy_packages = Vec::new();
     for (directory, anchor, range, expected, decoded) in [
         ("plain-text", AnchorId(1), 3..4, &b"B"[..], false),
         ("markdown", AnchorId(2), 4..9, &b"&#42;"[..], true),
@@ -648,7 +963,8 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
         let citation_revision = manifest.revision.clone();
         let representation = manifest.representation_id.clone();
         let package = VerifiedPackage::new(manifest, relative.to_owned(), digest);
-        catalog.register_package(&owner, &package).await.unwrap();
+        seed_legacy_package(&pool, &package).await;
+        legacy_packages.push(package);
         let citation = catalog
             .issue_citation(
                 &owner,
@@ -673,6 +989,57 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
         checks.push((citation, selection, source, expected));
     }
 
+    let distinct_revision = SourceRevision {
+        source_id: SourceId("unambiguous-legacy-source".into()),
+        ..legacy_packages[0].revision.clone()
+    };
+    let unambiguous = crate::package::write_package(
+        &root,
+        Path::new("legacy-unambiguous"),
+        &owner.workspace_id,
+        &distinct_revision,
+        &RepresentationId("unambiguous".into()),
+        &fs::read(root.join("plain-text/original.bin")).unwrap(),
+        &ParseContext {
+            max_input_bytes: 4096,
+            max_buffered_text_bytes: 4096,
+            max_blocks: 20,
+            max_diagnostics: 10,
+            max_diagnostic_bytes: 1024,
+            max_coverage_ranges: 10,
+            is_cancelled: &|| false,
+        },
+    )
+    .unwrap();
+    seed_legacy_package(&pool, &unambiguous).await;
+
+    migrate_revision_identity(&pool).await;
+    // Both frozen packages use the same legacy revision ID with different
+    // originals. Preserve their citations and refuse to pin either original.
+    for package in &legacy_packages {
+        assert!(matches!(
+            catalog.register_package(&owner, package).await,
+            Err(CatalogError::InvalidBinding)
+        ));
+    }
+    catalog
+        .register_package(&owner, &unambiguous)
+        .await
+        .unwrap();
+    let stored: (Vec<u8>, u64) = sqlx::query_as(
+        "SELECT original_sha256, original_byte_len FROM source_revisions
+         WHERE source_id = 'unambiguous-legacy-source'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        (
+            unambiguous.revision.sha256.to_vec(),
+            unambiguous.revision.byte_len
+        )
+    );
     drop(catalog);
     pool.close().await;
     let pool = MySqlPoolOptions::new()
@@ -703,4 +1070,50 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
             .is_empty()
     );
     pool.close().await;
+}
+
+async fn seed_legacy_package(pool: &MySqlPool, package: &VerifiedPackage) {
+    let workspace = package.workspace_id.0.as_bytes();
+    let library = package.revision.library_id.0.as_bytes();
+    let source = package.revision.source_id.0.as_bytes();
+    let revision = package.revision.revision_id.0.as_bytes();
+    let representation = package.representation_id.0.as_bytes();
+    sqlx::query("INSERT IGNORE INTO sources VALUES (?, ?, ?)")
+        .bind(workspace)
+        .bind(library)
+        .bind(source)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT IGNORE INTO source_revisions VALUES (?, ?, ?, ?)")
+        .bind(workspace)
+        .bind(library)
+        .bind(source)
+        .bind(revision)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO representations VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(workspace)
+        .bind(library)
+        .bind(source)
+        .bind(revision)
+        .bind(representation)
+        .bind(package.manifest_sha256.as_slice())
+        .bind(package.relative_directory.to_str().unwrap().as_bytes())
+        .execute(pool)
+        .await
+        .unwrap();
+    for anchor in package.anchor_ids() {
+        sqlx::query("INSERT INTO representation_anchors VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(workspace)
+            .bind(library)
+            .bind(source)
+            .bind(revision)
+            .bind(representation)
+            .bind(anchor.0)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
 }
