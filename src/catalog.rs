@@ -1,18 +1,30 @@
+use crate::package::{self, LoadedEvidencePackage, NativeResolvers};
 use crate::{
-    Caller, CitationId, EvidenceLocation, FragmentSource, LibraryAction, LibraryId,
-    MarkdownByteSpan, PackageManifest, ParseContext, PrincipalId, ResolvedEvidence, RevisionId,
+    ArtifactId, Caller, CitationEvidence, CitationEvidenceError, CitationId, DocxParagraphByteSpan,
+    DocxTextLocator, EvidenceLocation, EvidencePrecision, EvidenceReadLimits, FragmentSource,
+    IntakeError, LibraryAction, LibraryId, MarkdownByteSpan, NativeEvidenceResolver,
+    PackageManifest, ParseContext, PrincipalId, ResolvedEvidence, RevisionId, SourceByteSpan,
     SourceId, SourceRevision, WorkspaceId,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{MySql, MySqlPool, QueryBuilder, Transaction};
+use sqlx::{Executor, MySql, MySqlPool, QueryBuilder, Transaction};
 use std::{
     error::Error,
     fmt, io,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 #[cfg(test)]
 mod tests;
+
+// Hosts can set per-call limits through the rich API. The legacy wrapper
+// applies these defaults only to native v2 evidence.
+const LEGACY_NATIVE_LIMITS: EvidenceReadLimits = EvidenceReadLimits {
+    max_total_bytes: 64 * 1024 * 1024,
+    max_output_bytes: 8 * 1024 * 1024,
+    max_buffered_text_bytes: 8 * 1024 * 1024,
+};
 
 /// A processed interpretation of a captured source revision.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -21,6 +33,13 @@ pub struct RepresentationId(pub String);
 /// A location scoped to one representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AnchorId(pub u64);
+
+/// A source-backed selection in the sealed Markdown for one anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CitationSelection {
+    pub anchor_id: AnchorId,
+    pub markdown: MarkdownByteSpan,
+}
 
 /// Public failures from a catalog operation.
 #[derive(Debug)]
@@ -55,6 +74,7 @@ impl Error for CatalogError {
 pub struct MariaDbCatalog {
     pool: MySqlPool,
     package_root: PathBuf,
+    native_resolvers: Arc<NativeResolvers>,
 }
 
 /// A package whose manifest and seal have been verified under the package root.
@@ -90,6 +110,25 @@ impl VerifiedPackage {
     pub fn anchor_ids(&self) -> &[AnchorId] {
         &self.anchor_ids
     }
+
+    pub(crate) fn from_v2(
+        manifest: crate::PackageManifestV2,
+        relative_directory: PathBuf,
+        manifest_sha256: [u8; 32],
+    ) -> Self {
+        Self {
+            workspace_id: manifest.workspace_id,
+            revision: manifest.revision,
+            representation_id: manifest.representation_id,
+            relative_directory,
+            manifest_sha256,
+            anchor_ids: manifest
+                .anchors
+                .into_iter()
+                .map(|anchor| anchor.id)
+                .collect(),
+        }
+    }
 }
 
 /// The workspace that owns a library.
@@ -118,6 +157,7 @@ struct CitationBinding {
     revision_id: RevisionId,
     representation_id: RepresentationId,
     anchor_id: AnchorId,
+    selection: Option<MarkdownByteSpan>,
 }
 
 impl MariaDbCatalog {
@@ -137,7 +177,26 @@ impl MariaDbCatalog {
                 "package root must be a directory",
             )));
         }
-        Ok(Self { pool, package_root })
+        let mut native_resolvers = NativeResolvers::default();
+        native_resolvers
+            .register(Arc::new(package::SourceTextResolver))
+            .map_err(storage)?;
+        native_resolvers
+            .register(Arc::new(package::DocxParagraphResolver))
+            .map_err(storage)?;
+        Ok(Self {
+            pool,
+            package_root,
+            native_resolvers: Arc::new(native_resolvers),
+        })
+    }
+
+    /// Registers a format's versioned native locator decoder and reader.
+    pub fn register_evidence_resolver(
+        &mut self,
+        resolver: Arc<dyn NativeEvidenceResolver>,
+    ) -> Result<(), IntakeError> {
+        Arc::make_mut(&mut self.native_resolvers).register(resolver)
     }
 
     /// Creates a library and grants its owner all three actions atomically.
@@ -508,6 +567,104 @@ impl MariaDbCatalog {
         representation: &RepresentationId,
         anchor: AnchorId,
     ) -> Result<CitationId, CatalogError> {
+        self.issue_citation_binding(
+            caller,
+            library,
+            source,
+            revision,
+            representation,
+            (anchor, None),
+        )
+        .await
+    }
+
+    /// Issues a citation whose Markdown selection is fixed at issuance.
+    pub async fn issue_citation_for_selection(
+        &self,
+        caller: &Caller,
+        library: &LibraryId,
+        source: &SourceId,
+        revision: &RevisionId,
+        representation: &RepresentationId,
+        selection: CitationSelection,
+    ) -> Result<CitationId, CatalogError> {
+        self.issue_citation_binding(
+            caller,
+            library,
+            source,
+            revision,
+            representation,
+            (selection.anchor_id, Some(selection.markdown)),
+        )
+        .await
+    }
+
+    async fn issue_citation_binding(
+        &self,
+        caller: &Caller,
+        library: &LibraryId,
+        source: &SourceId,
+        revision: &RevisionId,
+        representation: &RepresentationId,
+        (anchor, selection): (AnchorId, Option<MarkdownByteSpan>),
+    ) -> Result<CitationId, CatalogError> {
+        let mut binding = CitationBinding {
+            citation_id: CitationId(String::new()),
+            workspace_id: caller.workspace_id.clone(),
+            library_id: library.clone(),
+            source_id: source.clone(),
+            revision_id: revision.clone(),
+            representation_id: representation.clone(),
+            anchor_id: anchor,
+            selection,
+        };
+        let verified_location = if let Some(selection) = binding.selection {
+            self.check_maintainer(caller, library).await?;
+            validate_ids(&[&source.0, &revision.0, &representation.0])?;
+            let (directory, digest) = binding.anchor_package(&self.pool).await?;
+            let root = self.package_root.clone();
+            let workspace = binding.workspace_id.clone();
+            let library = binding.library_id.clone();
+            let source = binding.source_id.clone();
+            let revision = binding.revision_id.clone();
+            let representation = binding.representation_id.clone();
+            let path = directory.clone();
+            let expected_digest = digest.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut remaining = LEGACY_NATIVE_LIMITS.max_total_bytes;
+                let package = package::load_evidence_package(
+                    &root,
+                    Path::new(&path),
+                    &expected_digest,
+                    &mut remaining,
+                )?;
+                let (package_workspace, package_revision, package_representation) = package.owner();
+                if package_workspace != &workspace
+                    || package_revision.library_id != library
+                    || package_revision.source_id != source
+                    || package_revision.revision_id != revision
+                    || package_representation != &representation
+                {
+                    return Err(CatalogError::InvalidBinding);
+                }
+                match package {
+                    LoadedEvidencePackage::V1(manifest, markdown, _) => {
+                        package::validate_citation_selection(
+                            &manifest, &markdown, anchor, selection,
+                        )
+                    }
+                    LoadedEvidencePackage::V2(manifest, markdown, _) => {
+                        package::validate_selection(&manifest, &markdown, anchor, selection)
+                    }
+                }
+            })
+            .await
+            .map_err(storage)??;
+            Some((directory, digest))
+        } else {
+            None
+        };
+
         let mut transaction = self.pool.begin().await.map_err(storage)?;
         require_action(
             &mut transaction,
@@ -517,27 +674,27 @@ impl MariaDbCatalog {
         )
         .await?;
         validate_ids(&[&source.0, &revision.0, &representation.0])?;
-        let binding = CitationBinding {
-            citation_id: CitationId(
-                sqlx::query_scalar("SELECT UUID()")
-                    .fetch_one(&mut *transaction)
-                    .await
-                    .map_err(storage)?,
-            ),
-            workspace_id: caller.workspace_id.clone(),
-            library_id: library.clone(),
-            source_id: source.clone(),
-            revision_id: revision.clone(),
-            representation_id: representation.clone(),
-            anchor_id: anchor,
-        };
+        if let Some(verified_location) = verified_location
+            && binding.anchor_package(&mut *transaction).await? != verified_location
+        {
+            return Err(CatalogError::InvalidBinding);
+        }
+        binding.citation_id = CitationId(
+            sqlx::query_scalar("SELECT UUID()")
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(storage)?,
+        );
         sqlx::query("INSERT INTO citation_bindings
-                     (citation_id, workspace_id, library_id, source_id, revision_id, representation_id, anchor_id)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)")
+                     (citation_id, workspace_id, library_id, source_id, revision_id, representation_id,
+                      anchor_id, selection_start, selection_end)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(binding.citation_id.0.as_bytes()).bind(binding.workspace_id.0.as_bytes())
             .bind(binding.library_id.0.as_bytes()).bind(binding.source_id.0.as_bytes())
             .bind(binding.revision_id.0.as_bytes()).bind(binding.representation_id.0.as_bytes())
             .bind(binding.anchor_id.0)
+            .bind(binding.selection.map(MarkdownByteSpan::start))
+            .bind(binding.selection.map(MarkdownByteSpan::end))
             .execute(&mut *transaction).await.map_err(citation_insert_error)?;
         transaction.commit().await.map_err(storage)?;
         Ok(binding.citation_id)
@@ -555,7 +712,7 @@ impl MariaDbCatalog {
             caller,
             library,
             citation,
-            async |anchor, directory, digest| {
+            async |anchor, directory, digest, _| {
                 Ok((anchor, self.read_manifest(&directory, &digest).await?))
             },
         )
@@ -571,29 +728,14 @@ impl MariaDbCatalog {
         citation: &CitationId,
         selection: Option<MarkdownByteSpan>,
     ) -> Result<Vec<(FragmentSource, Vec<u8>)>, CatalogError> {
-        let root = self.package_root.clone();
-        let workspace = caller.workspace_id.clone();
-        let owner_library = library.clone();
-        self.read_authorized(
-            caller,
-            library,
-            citation,
-            async move |anchor, directory, digest| {
-                tokio::task::spawn_blocking(move || {
-                    let (manifest, markdown, original) =
-                        crate::package::read_package(&root, Path::new(&directory), &digest)?;
-                    if manifest.revision.library_id != owner_library
-                        || manifest.workspace_id != workspace
-                    {
-                        return Err(CatalogError::Unavailable);
-                    }
-                    crate::package::select(&manifest, &markdown, &original, anchor, selection)
-                })
-                .await
-                .map_err(storage)?
-            },
-        )
-        .await
+        self.resolve_evidence(caller, library, citation, selection)
+            .await?
+            .into_iter()
+            .map(|evidence| match evidence.location {
+                EvidenceLocation::SourceBytes(source) => Ok((source, evidence.bytes)),
+                EvidenceLocation::DocxText(_) => Err(unsupported_legacy()),
+            })
+            .collect()
     }
 
     /// Resolves a citation in selection order after checking the current grant.
@@ -605,26 +747,142 @@ impl MariaDbCatalog {
         citation: &CitationId,
         selection: Option<MarkdownByteSpan>,
     ) -> Result<Vec<ResolvedEvidence>, CatalogError> {
-        Ok(self
-            .open_evidence(caller, library, citation, selection)
-            .await?
-            .into_iter()
-            .map(|(source, bytes)| ResolvedEvidence {
-                location: EvidenceLocation::SourceBytes(source),
-                bytes,
-            })
-            .collect())
+        let root = self.package_root.clone();
+        let workspace = caller.workspace_id.clone();
+        let owner_library = library.clone();
+        let resolvers = Arc::clone(&self.native_resolvers);
+        self.read_authorized(
+            caller,
+            library,
+            citation,
+            async move |anchor, directory, digest, saved| {
+                tokio::task::spawn_blocking(move || {
+                    let selection = effective_selection(saved, selection)?;
+                    let mut remaining = LEGACY_NATIVE_LIMITS.max_total_bytes;
+                    let package = package::load_legacy_evidence_package(
+                        &root,
+                        Path::new(&directory),
+                        &digest,
+                        &mut remaining,
+                    )?;
+                    let (package_workspace, revision, _) = package.owner();
+                    if revision.library_id != owner_library || package_workspace != &workspace {
+                        return Err(CatalogError::Unavailable);
+                    }
+                    match package {
+                        LoadedEvidencePackage::V1(manifest, markdown, original) => Ok(
+                            package::select(&manifest, &markdown, &original, anchor, selection)?
+                                .into_iter()
+                                .map(|(source, bytes)| ResolvedEvidence {
+                                    location: EvidenceLocation::SourceBytes(source),
+                                    bytes,
+                                })
+                                .collect(),
+                        ),
+                        LoadedEvidencePackage::V2(manifest, markdown, directory) => {
+                            let evidence = package::resolve_native(
+                                &directory,
+                                &manifest,
+                                &markdown,
+                                anchor,
+                                selection,
+                                EvidenceReadLimits {
+                                    max_total_bytes: remaining,
+                                    ..LEGACY_NATIVE_LIMITS
+                                },
+                                &resolvers,
+                            )
+                            .map_err(|error| match error {
+                                CitationEvidenceError::Catalog(error) => error,
+                                CitationEvidenceError::UnsupportedLocator { .. } => {
+                                    unsupported_legacy()
+                                }
+                            })?;
+                            legacy_evidence(evidence, manifest.revision.byte_len)
+                        }
+                    }
+                })
+                .await
+                .map_err(storage)?
+            },
+        )
+        .await
     }
 
-    async fn read_authorized<T>(
+    /// Resolves a citation with its Markdown ranges, mapping precision and
+    /// unmapped gaps, within the host's per-lookup limits.
+    pub async fn resolve_citation_evidence(
         &self,
         caller: &Caller,
         library: &LibraryId,
         citation: &CitationId,
-        read: impl AsyncFnOnce(AnchorId, String, Vec<u8>) -> Result<T, CatalogError>,
-    ) -> Result<T, CatalogError> {
-        let (anchor, directory, digest) = self.citation_location(caller, library, citation).await?;
-        let result = read(anchor, directory, digest).await;
+        selection: Option<MarkdownByteSpan>,
+        limits: &EvidenceReadLimits,
+    ) -> Result<CitationEvidence, CitationEvidenceError> {
+        let root = self.package_root.clone();
+        let workspace = caller.workspace_id.clone();
+        let owner_library = library.clone();
+        let limits = *limits;
+        let resolvers = Arc::clone(&self.native_resolvers);
+        self.read_authorized(
+            caller,
+            library,
+            citation,
+            async move |anchor, directory, digest, saved| {
+                tokio::task::spawn_blocking(move || {
+                    let selection = effective_selection(saved, selection)?;
+                    let mut remaining = limits.max_total_bytes;
+                    let package = package::load_evidence_package(
+                        &root,
+                        Path::new(&directory),
+                        &digest,
+                        &mut remaining,
+                    )?;
+                    let (package_workspace, revision, _) = package.owner();
+                    if revision.library_id != owner_library || package_workspace != &workspace {
+                        return Err(CatalogError::Unavailable.into());
+                    }
+                    match package {
+                        LoadedEvidencePackage::V1(manifest, markdown, original) => {
+                            package::select_v1_rich(
+                                &manifest, &markdown, &original, anchor, selection, &limits,
+                                remaining,
+                            )
+                            .map_err(CitationEvidenceError::from)
+                        }
+                        LoadedEvidencePackage::V2(manifest, markdown, directory) => {
+                            package::resolve_native(
+                                &directory,
+                                &manifest,
+                                &markdown,
+                                anchor,
+                                selection,
+                                EvidenceReadLimits {
+                                    max_total_bytes: remaining,
+                                    ..limits
+                                },
+                                &resolvers,
+                            )
+                        }
+                    }
+                })
+                .await
+                .map_err(storage)?
+            },
+        )
+        .await
+    }
+
+    async fn read_authorized<T, E: From<CatalogError>>(
+        &self,
+        caller: &Caller,
+        library: &LibraryId,
+        citation: &CitationId,
+        read: impl AsyncFnOnce(AnchorId, String, Vec<u8>, Option<MarkdownByteSpan>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (anchor, directory, digest, selection) =
+            self.citation_location(caller, library, citation).await?;
+        let result = read(anchor, directory, digest, selection).await;
         self.citation_location(caller, library, citation).await?;
         result
     }
@@ -634,9 +892,11 @@ impl MariaDbCatalog {
         caller: &Caller,
         library: &LibraryId,
         citation: &CitationId,
-    ) -> Result<(AnchorId, String, Vec<u8>), CatalogError> {
-        let (anchor, relative_directory, digest): (u64, Vec<u8>, Vec<u8>) = sqlx::query_as(
-            "SELECT c.anchor_id, r.package_relative_directory, r.manifest_sha256
+    ) -> Result<(AnchorId, String, Vec<u8>, Option<MarkdownByteSpan>), CatalogError> {
+        let (anchor, relative_directory, digest, selection_start, selection_end):
+            (u64, Vec<u8>, Vec<u8>, Option<u64>, Option<u64>) = sqlx::query_as(
+            "SELECT c.anchor_id, r.package_relative_directory, r.manifest_sha256,
+                    c.selection_start, c.selection_end
              FROM citation_bindings c
              JOIN library_grants g ON (g.workspace_id, g.library_id) = (c.workspace_id, c.library_id)
              JOIN representations r
@@ -649,7 +909,14 @@ impl MariaDbCatalog {
         .bind(caller.principal_id.0.as_bytes()).bind(action_bytes(LibraryAction::ReadContent))
         .fetch_optional(&self.pool).await.map_err(storage)?.ok_or(CatalogError::Unavailable)?;
         let relative_directory = String::from_utf8(relative_directory).map_err(storage)?;
-        Ok((AnchorId(anchor), relative_directory, digest))
+        let selection = match (selection_start, selection_end) {
+            (None, None) => None,
+            (Some(start), Some(end)) if start < end => {
+                Some(MarkdownByteSpan::from_ordered(start, end))
+            }
+            _ => return Err(CatalogError::InvalidBinding),
+        };
+        Ok((AnchorId(anchor), relative_directory, digest, selection))
     }
 
     async fn read_manifest(
@@ -690,6 +957,109 @@ impl MariaDbCatalog {
             )));
         }
         Ok(bytes)
+    }
+}
+
+fn effective_selection(
+    saved: Option<MarkdownByteSpan>,
+    requested: Option<MarkdownByteSpan>,
+) -> Result<Option<MarkdownByteSpan>, CatalogError> {
+    match (saved, requested) {
+        (Some(saved), Some(requested)) if !saved.contains(requested) || requested.is_empty() => {
+            Err(CatalogError::InvalidBinding)
+        }
+        (Some(saved), None) => Ok(Some(saved)),
+        (_, requested) => Ok(requested),
+    }
+}
+
+fn unsupported_legacy() -> CatalogError {
+    storage(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this evidence location requires the rich citation API",
+    ))
+}
+
+fn legacy_evidence(
+    evidence: CitationEvidence,
+    original_len: u64,
+) -> Result<Vec<ResolvedEvidence>, CatalogError> {
+    evidence
+        .fragments
+        .into_iter()
+        .map(|fragment| {
+            let locator = fragment.location.locator;
+            if fragment.location.artifact != ArtifactId::Original || locator.version != 1 {
+                return Err(unsupported_legacy());
+            }
+            let location = match locator.scheme.as_str() {
+                package::SOURCE_TEXT_SCHEME => {
+                    let (start, end) = fragment
+                        .text_bytes
+                        .map_or((0, original_len), |span| (span.start(), span.end()));
+                    let span = SourceByteSpan::new(start, end, original_len)
+                        .ok_or(CatalogError::InvalidBinding)?;
+                    EvidenceLocation::SourceBytes(match fragment.precision {
+                        EvidencePrecision::Exact => FragmentSource::Verbatim(span),
+                        EvidencePrecision::Decoded => FragmentSource::Decoded(span),
+                        EvidencePrecision::Region => FragmentSource::Region(span),
+                    })
+                }
+                "rustybrain/ooxml-paragraph" if fragment.precision == EvidencePrecision::Exact => {
+                    #[derive(serde::Deserialize)]
+                    struct ParagraphAddress {
+                        part: String,
+                        paragraph: u32,
+                    }
+                    let address: ParagraphAddress =
+                        serde_json::from_value(locator.address).map_err(storage)?;
+                    let excerpt = std::str::from_utf8(&fragment.payload.bytes).map_err(storage)?;
+                    let (start, end) = fragment
+                        .text_bytes
+                        .map_or((0, excerpt.len() as u64), |span| (span.start(), span.end()));
+                    if excerpt.len() as u64 != end - start {
+                        return Err(CatalogError::InvalidBinding);
+                    }
+                    EvidenceLocation::DocxText(DocxTextLocator {
+                        part_name: address.part,
+                        paragraph_index: address.paragraph,
+                        utf8_bytes: DocxParagraphByteSpan::from_ordered(start, end),
+                    })
+                }
+                _ => return Err(unsupported_legacy()),
+            };
+            Ok(ResolvedEvidence {
+                location,
+                bytes: fragment.payload.bytes,
+            })
+        })
+        .collect()
+}
+
+impl CitationBinding {
+    async fn anchor_package<'a>(
+        &self,
+        executor: impl Executor<'a, Database = MySql>,
+    ) -> Result<(String, Vec<u8>), CatalogError> {
+        let (directory, digest): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT r.package_relative_directory, r.manifest_sha256
+             FROM representation_anchors a
+             JOIN representations r USING (workspace_id, library_id, source_id, revision_id, representation_id)
+             WHERE a.workspace_id = ? AND a.library_id = ? AND a.source_id = ?
+               AND a.revision_id = ? AND a.representation_id = ? AND a.anchor_id = ?
+             FOR UPDATE",
+        )
+        .bind(self.workspace_id.0.as_bytes())
+        .bind(self.library_id.0.as_bytes())
+        .bind(self.source_id.0.as_bytes())
+        .bind(self.revision_id.0.as_bytes())
+        .bind(self.representation_id.0.as_bytes())
+        .bind(self.anchor_id.0)
+        .fetch_optional(executor)
+        .await
+        .map_err(storage)?
+        .ok_or(CatalogError::InvalidBinding)?;
+        Ok((String::from_utf8(directory).map_err(storage)?, digest))
     }
 }
 

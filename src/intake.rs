@@ -68,7 +68,7 @@ pub struct BlockStart {
     pub source_start: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LinkTarget {
     Inline {
         destination: String,
@@ -80,7 +80,7 @@ pub enum LinkTarget {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InlineMarkup {
     Emphasis,
     Strong,

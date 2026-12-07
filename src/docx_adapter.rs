@@ -110,7 +110,10 @@ impl DocxAdapter {
         limits: &DocxLimits,
     ) -> Result<DocxProjection, IntakeError> {
         match version {
-            DocxProjectionVersion::V1 => parser::project(original, context, limits, None),
+            DocxProjectionVersion::V1 => {
+                let mut expanded = limits.max_expanded_xml_bytes;
+                parser::project(original, context, limits, None, &mut expanded)
+            }
         }
     }
 
@@ -123,8 +126,30 @@ impl DocxAdapter {
         context: &ParseContext<'_>,
         limits: &DocxLimits,
     ) -> Result<DocxParagraph, IntakeError> {
+        let mut expanded = limits.max_expanded_xml_bytes;
+        self.project_paragraph_with_budget(
+            original,
+            locator,
+            version,
+            context,
+            limits,
+            &mut expanded,
+        )
+    }
+
+    pub(crate) fn project_paragraph_with_budget(
+        &self,
+        original: &[u8],
+        locator: &DocxTextLocator,
+        version: DocxProjectionVersion,
+        context: &ParseContext<'_>,
+        limits: &DocxLimits,
+        expanded: &mut u64,
+    ) -> Result<DocxParagraph, IntakeError> {
         let projection = match version {
-            DocxProjectionVersion::V1 => parser::project(original, context, limits, Some(locator)),
+            DocxProjectionVersion::V1 => {
+                parser::project(original, context, limits, Some(locator), expanded)
+            }
         }?;
         projection
             .paragraphs

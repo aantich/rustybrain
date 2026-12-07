@@ -2,14 +2,17 @@ use std::{
     io::Write,
     panic,
     process::{self, Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MIGRATIONS: &str = concat!(
-    include_str!("../migrations/0001_catalog.sql"),
-    "\n",
-    include_str!("../migrations/0002_source_revision_identity.sql"),
-);
+static TEST_DATABASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+const INITIAL_SCHEMA: &str = include_str!("../migrations/0001_catalog.sql");
+const REVISION_IDENTITY_MIGRATION: &str =
+    include_str!("../migrations/0002_source_revision_identity.sql");
+const CITATION_SELECTION_MIGRATION: &str =
+    include_str!("../migrations/0003_citation_selection.sql");
 
 fn sql(database: Option<&str>, statements: &str) -> Output {
     let socket = std::env::var_os("RUSTYBRAIN_MARIADB_TEST_SOCKET")
@@ -75,13 +78,24 @@ fn resolve(database: &str, library: &str, reader: &str, citation: &str) -> Strin
 #[test]
 #[ignore = "requires a disposable MariaDB server and the mariadb client"]
 fn mariadb_catalog_enforces_ownership_history_and_revocation() {
+    with_test_database(exercise_catalog);
+}
+
+#[test]
+#[ignore = "requires a disposable MariaDB server and the mariadb client"]
+fn mariadb_catalog_resumes_revision_identity_migration() {
+    with_test_database(exercise_interrupted_migration);
+}
+
+fn with_test_database(exercise: impl FnOnce(&str) + panic::UnwindSafe) {
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let database = format!("rustybrain_catalog_{}_{clock}", process::id());
+    let sequence = TEST_DATABASE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let database = format!("rustybrain_catalog_{}_{clock}_{sequence}", process::id());
     succeeded(sql(None, &format!("CREATE DATABASE {database};")));
-    let result = panic::catch_unwind(|| exercise_catalog(&database));
+    let result = panic::catch_unwind(|| exercise(&database));
     succeeded(sql(None, &format!("DROP DATABASE {database};")));
     if let Err(error) = result {
         panic::resume_unwind(error);
@@ -89,7 +103,9 @@ fn mariadb_catalog_enforces_ownership_history_and_revocation() {
 }
 
 fn exercise_catalog(database: &str) {
-    succeeded(sql(Some(database), MIGRATIONS));
+    succeeded(sql(Some(database), INITIAL_SCHEMA));
+    succeeded(sql(Some(database), REVISION_IDENTITY_MIGRATION));
+    succeeded(sql(Some(database), CITATION_SELECTION_MIGRATION));
     succeeded(sql(
         Some(database),
         "INSERT INTO libraries VALUES ('work', 'finance'), ('work', 'sales');
@@ -104,8 +120,8 @@ fn exercise_catalog(database: &str) {
             ('work', 'finance', 'shared-file', 'r1', 'finance-rep', 1),
             ('work', 'sales', 'shared-file', 'r1', 'sales-rep', 1);
          INSERT INTO citation_bindings VALUES
-            ('finance-citation', 'work', 'finance', 'shared-file', 'r1', 'finance-rep', 1),
-            ('sales-citation', 'work', 'sales', 'shared-file', 'r1', 'sales-rep', 1);
+            ('finance-citation', 'work', 'finance', 'shared-file', 'r1', 'finance-rep', 1, NULL, NULL),
+            ('sales-citation', 'work', 'sales', 'shared-file', 'r1', 'sales-rep', 1, NULL, NULL);
          INSERT INTO library_grants VALUES
             ('work', 'finance', 'reader', 'read_content'),
             ('work', 'finance', 'reader', 'maintain_content'),
@@ -119,7 +135,7 @@ fn exercise_catalog(database: &str) {
         sql(
             Some(database),
             "INSERT INTO citation_bindings VALUES
-                ('wrong-owner', 'work', 'finance', 'shared-file', 'r1', 'sales-rep', 1);",
+                ('wrong-owner', 'work', 'finance', 'shared-file', 'r1', 'sales-rep', 1, NULL, NULL);",
         ),
         1452,
     );
@@ -127,9 +143,31 @@ fn exercise_catalog(database: &str) {
         sql(
             Some(database),
             "INSERT INTO citation_bindings VALUES
-                ('finance-citation', 'work', 'sales', 'shared-file', 'r1', 'sales-rep', 1);",
+                ('finance-citation', 'work', 'sales', 'shared-file', 'r1', 'sales-rep', 1, NULL, NULL);",
         ),
         1062,
+    );
+    for range in ["NULL, 5", "5, NULL", "5, 5", "7, 5"] {
+        rejected(
+            sql(
+                Some(database),
+                &format!("INSERT INTO citation_bindings VALUES
+                    ('bad-selection', 'work', 'finance', 'shared-file', 'r1', 'finance-rep', 1, {range});"),
+            ),
+            4025,
+        );
+    }
+    succeeded(sql(
+        Some(database),
+        "INSERT INTO citation_bindings VALUES
+            ('selected', 'work', 'finance', 'shared-file', 'r1', 'finance-rep', 1, 3, 4);",
+    ));
+    rejected(
+        sql(
+            Some(database),
+            "UPDATE citation_bindings SET selection_end = 5 WHERE citation_id = 'selected';",
+        ),
+        1644,
     );
     rejected(
         sql(
@@ -205,7 +243,7 @@ fn exercise_catalog(database: &str) {
             ('work', 'finance', 'shared-file', 'r2', 'finance-new', UNHEX(REPEAT('cc', 32)), 'finance/second');
          INSERT INTO representation_anchors VALUES ('work', 'finance', 'shared-file', 'r2', 'finance-new', 1);
          INSERT INTO citation_bindings VALUES
-            ('finance-replacement', 'work', 'finance', 'shared-file', 'r2', 'finance-new', 1);",
+            ('finance-replacement', 'work', 'finance', 'shared-file', 'r2', 'finance-new', 1, NULL, NULL);",
     ));
     assert_eq!(
         resolve(database, "finance", "reader", "finance-citation"),
@@ -231,5 +269,52 @@ fn exercise_catalog(database: &str) {
     assert_eq!(
         resolve(database, "finance", "both", "finance-citation"),
         original
+    );
+}
+
+fn exercise_interrupted_migration(database: &str) {
+    succeeded(sql(Some(database), INITIAL_SCHEMA));
+    let (columns, _) = REVISION_IDENTITY_MIGRATION
+        .split_once("\nDELIMITER //\n")
+        .unwrap();
+    succeeded(sql(Some(database), columns));
+    succeeded(sql(
+        Some(database),
+        "INSERT INTO libraries VALUES ('work', 'finance');
+         INSERT INTO sources VALUES ('work', 'finance', 'document');
+         INSERT INTO source_revisions VALUES
+            ('work', 'finance', 'document', 'pinned', UNHEX(REPEAT('11', 32)), 10),
+            ('work', 'finance', 'document', 'legacy', NULL, NULL);",
+    ));
+    let trigger_count = "SELECT COUNT(*) FROM information_schema.TRIGGERS
+                         WHERE TRIGGER_SCHEMA = DATABASE()
+                           AND TRIGGER_NAME = 'source_revision_original_immutable';";
+    assert_eq!(succeeded(sql(Some(database), trigger_count)), "0\n");
+
+    for _ in 0..2 {
+        succeeded(sql(Some(database), REVISION_IDENTITY_MIGRATION));
+        assert_eq!(succeeded(sql(Some(database), trigger_count)), "1\n");
+    }
+    assert_eq!(
+        succeeded(sql(
+            Some(database),
+            "SELECT revision_id, LOWER(HEX(original_sha256)), original_byte_len
+             FROM source_revisions ORDER BY revision_id;",
+        )),
+        format!("legacy\tNULL\tNULL\npinned\t{}\t10\n", "11".repeat(32)),
+    );
+    rejected(
+        sql(
+            Some(database),
+            "UPDATE source_revisions SET original_byte_len = 11 WHERE revision_id = 'pinned';",
+        ),
+        1644,
+    );
+    rejected(
+        sql(
+            Some(database),
+            "UPDATE source_revisions SET original_byte_len = 11 WHERE revision_id = 'legacy';",
+        ),
+        4025,
     );
 }

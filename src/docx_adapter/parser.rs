@@ -1,10 +1,12 @@
 mod paragraph;
+mod text_budget;
 
 use super::*;
 use std::{
     collections::HashMap,
     io::{self, BufReader, Cursor, Read},
 };
+use text_budget::BoundText;
 use xml::{
     attribute::OwnedAttribute,
     name::OwnedName,
@@ -31,7 +33,8 @@ struct Style {
 }
 
 type Styles = HashMap<String, Style>;
-type PartReader<'a, 'data> = EventReader<BufReader<Expanded<'a, ZipFile<'a, Cursor<&'data [u8]>>>>>;
+type XmlReader<R> = EventReader<BoundText<R>>;
+type PartReader<'a, 'data> = XmlReader<BufReader<Expanded<'a, ZipFile<'a, Cursor<&'data [u8]>>>>>;
 
 struct Expanded<'a, R> {
     reader: R,
@@ -64,6 +67,7 @@ pub(super) fn project(
     context: &ParseContext<'_>,
     limits: &DocxLimits,
     locator: Option<&DocxTextLocator>,
+    expanded: &mut u64,
 ) -> Result<DocxProjection, IntakeError> {
     context.check_cancelled()?;
     if original.len() as u64 > context.max_input_bytes {
@@ -72,21 +76,23 @@ pub(super) fn project(
         });
     }
     let mut archive = ZipArchive::new(Cursor::new(original)).map_err(zip_error)?;
-    let mut expanded = limits.max_expanded_xml_bytes;
     let part_name = relationship(
         &mut archive,
         "_rels/.rels",
         "/",
         "officeDocument",
-        &mut expanded,
+        expanded,
         context,
     )?
     .ok_or_else(|| invalid("DOCX main document relationship is missing"))?;
     if locator.is_some_and(|locator| locator.part_name != part_name) {
         return Err(invalid_locator());
     }
-    let styles = styles(&mut archive, &part_name, &mut expanded, context)?;
-    let mut reader = open_xml(&mut archive, &part_name, &mut expanded)?;
+    let styles = styles(&mut archive, &part_name, expanded, context)?;
+    let mut reader = open_xml(&mut archive, &part_name, expanded)?;
+    reader
+        .source_mut()
+        .set_limit(context.max_buffered_text_bytes);
     let preserve_space = enter_body(&mut reader, context)?;
     let mut projection = DocxProjection::new(part_name);
     let mut remaining_text = context.max_buffered_text_bytes;
@@ -220,7 +226,7 @@ fn validate_range(locator: &DocxTextLocator, paragraph: &DocxParagraph) -> Resul
 }
 
 fn enter_body(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
 ) -> Result<bool, IntakeError> {
     let attributes = root(reader, "document", WORD, context)?;
@@ -243,7 +249,7 @@ fn enter_body(
 }
 
 fn finish_document(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
 ) -> Result<(), IntakeError> {
     loop {
@@ -382,7 +388,7 @@ fn styles(
 }
 
 fn style_properties(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
 ) -> Result<Style, IntakeError> {
     let mut style = Style::default();
@@ -419,18 +425,18 @@ fn open_xml<'a, 'data>(
     };
     let config = ParserConfig::new()
         .allow_multiple_root_elements(false)
-        .cdata_to_characters(true)
+        .coalesce_characters(false)
         .whitespace_to_characters(true)
         .max_entity_expansion_depth(0)
         .max_entity_expansion_length(0);
     Ok(EventReader::new_with_config(
-        BufReader::new(expanded),
+        BoundText::new(BufReader::new(expanded), None),
         config,
     ))
 }
 
 fn root(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     local_name: &str,
     namespaces: &[&str],
     context: &ParseContext<'_>,
@@ -450,10 +456,7 @@ fn root(
     }
 }
 
-fn skip(
-    reader: &mut EventReader<impl Read>,
-    context: &ParseContext<'_>,
-) -> Result<(), IntakeError> {
+fn skip(reader: &mut XmlReader<impl Read>, context: &ParseContext<'_>) -> Result<(), IntakeError> {
     let mut depth = 1_usize;
     while depth > 0 {
         match event(reader, context)? {
@@ -467,22 +470,37 @@ fn skip(
 }
 
 fn event(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
 ) -> Result<XmlEvent, IntakeError> {
     context.check_cancelled()?;
     match reader.next() {
+        Ok(XmlEvent::StartDocument { encoding, .. })
+            if !["UTF-8", "UTF-16", "UTF-16LE", "UTF-16BE"]
+                .iter()
+                .any(|allowed| encoding.eq_ignore_ascii_case(allowed)) =>
+        {
+            Err(invalid("DOCX XML encoding must be UTF-8 or UTF-16"))
+        }
         Ok(XmlEvent::Doctype { .. }) => {
             Err(invalid("DOCX XML contains a document type declaration"))
         }
         Ok(event) => Ok(event),
         Err(error) => {
             if let ErrorKind::Io(cause) = error.kind() {
-                if let Some(IntakeError::LimitExceeded { resource }) = cause
+                if let Some(guard) = cause
                     .get_ref()
                     .and_then(|error| error.downcast_ref::<IntakeError>())
                 {
-                    return Err(IntakeError::LimitExceeded { resource });
+                    match guard {
+                        IntakeError::LimitExceeded { resource } => {
+                            return Err(IntakeError::LimitExceeded { resource });
+                        }
+                        IntakeError::InvalidInput(message) => {
+                            return Err(IntakeError::InvalidInput(message.clone()));
+                        }
+                        _ => {}
+                    }
                 }
                 return Err(IntakeError::Io(io::Error::new(cause.kind(), error)));
             }

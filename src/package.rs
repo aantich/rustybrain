@@ -1,10 +1,22 @@
 mod render;
+mod v2;
+
+pub use v2::{
+    CoverageScope, CoverageState, InlineAnnotation, PackageArtifact, PackageBlockV2,
+    PackageManifestV2, PackageReport,
+};
+pub(crate) use v2::{
+    DocxParagraphResolver, NativeResolvers, SOURCE_TEXT_SCHEME, SourceTextResolver, resolve_native,
+    validate_selection,
+};
 
 use crate::{
-    AnchorId, BlockId, BlockKind, CatalogError, FragmentSource, IntakeEvent, IntakeOutcome,
-    LibraryId, MarkdownAdapter, ParseContext, ParseReport, Part, PartId, PlainTextAdapter,
-    RepresentationId, SourceByteSpan, SourceFormat, SourceRevision, VerifiedPackage, WorkspaceId,
-    dispatch_intake,
+    AnchorId, ArtifactId, BlockId, BlockKind, CatalogError, CitationEvidence, EvidenceFragment,
+    EvidenceGap, EvidenceGapKind, EvidencePayload, EvidencePrecision, EvidenceReadLimits,
+    FragmentSource, IntakeError, IntakeEvent, IntakeOutcome, LibraryId, MarkdownAdapter,
+    NativeContainer, NativeContainerId, NativeLocator, ParseContext, ParseReport, Part, PartId,
+    PlainTextAdapter, RepresentationId, SourceByteSpan, SourceFormat, SourceRevision, TextByteSpan,
+    VerifiedPackage, WorkspaceId, dispatch_intake,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,7 +24,7 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -52,6 +64,23 @@ impl MarkdownByteSpan {
 
     pub fn end(self) -> u64 {
         self.end
+    }
+
+    pub(crate) fn from_ordered(start: u64, end: u64) -> Self {
+        debug_assert!(start <= end);
+        Self { start, end }
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
+    pub(crate) fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.start.max(other.start) < self.end.min(other.end)
     }
 
     fn slice(self, markdown: &str) -> Option<&str> {
@@ -144,9 +173,84 @@ pub(crate) fn write_package(
     original: &[u8],
     context: &ParseContext<'_>,
 ) -> Result<VerifiedPackage, CatalogError> {
-    let (manifest, markdown) = build(workspace_id, revision, representation_id, original, context)?;
+    check_relative(relative)?;
+    let probe = crate::SourceProbe {
+        prefix: original.get(..4096).unwrap_or(original),
+        filename: revision.filename.as_deref(),
+        media_type_hint: revision.media_type_hint.as_deref(),
+    };
+    if crate::intake::hinted_format(&probe) == Some(SourceFormat::Docx) {
+        validate_original(revision, original)?;
+        let (manifest, markdown) =
+            v2::build_docx(workspace_id, revision, representation_id, original, context)?;
+        return write_sealed(
+            root,
+            relative,
+            original,
+            &markdown,
+            &serde_json::to_vec(&manifest).map_err(storage)?,
+            context,
+        );
+    }
+    let (manifest, rendered) =
+        build_text(workspace_id, revision, representation_id, original, context)?;
     let metadata = serde_json::to_vec(&manifest).map_err(storage)?;
-    let digest: [u8; 32] = Sha256::digest(&metadata).into();
+    // A retry against an installed v1 package keeps the original wire format
+    // when its seal exactly matches the capture and representation.
+    let mut seal_budget = 32;
+    let old_seal = Sha256::digest(&metadata);
+    let identical_v1 = resolve_directory(root, relative).is_ok_and(|directory| {
+        read_bounded_file(&directory.join(SEAL), &mut seal_budget)
+            .is_ok_and(|seal| seal.as_slice() == old_seal.as_slice())
+    });
+    if manifest.source_format == SourceFormat::Markdown && !identical_v1 {
+        let original_text = std::str::from_utf8(original).map_err(storage)?;
+        let (manifest, markdown) = v2::build_markdown(manifest, rendered, original_text)?;
+        let metadata = serde_json::to_vec(&manifest).map_err(storage)?;
+        return write_sealed(root, relative, original, &markdown, &metadata, context);
+    }
+    write_sealed(
+        root,
+        relative,
+        original,
+        &rendered.markdown,
+        &metadata,
+        context,
+    )
+}
+
+fn write_sealed(
+    root: &Path,
+    relative: &Path,
+    original: &[u8],
+    markdown: &str,
+    metadata: &[u8],
+    context: &ParseContext<'_>,
+) -> Result<VerifiedPackage, CatalogError> {
+    let digest: [u8; 32] = Sha256::digest(metadata).into();
+    install_package(
+        root,
+        relative,
+        &digest,
+        [
+            (ORIGINAL, original),
+            (MARKDOWN, markdown.as_bytes()),
+            (MANIFEST, metadata),
+            (SEAL, &digest),
+        ],
+        context,
+        sync_directory,
+    )
+}
+
+fn install_package(
+    root: &Path,
+    relative: &Path,
+    digest: &[u8; 32],
+    members: [(&str, &[u8]); 4],
+    context: &ParseContext<'_>,
+    mut sync: impl FnMut(&Path) -> Result<(), CatalogError>,
+) -> Result<VerifiedPackage, CatalogError> {
     check_relative(relative)?;
     let parent = relative.parent().ok_or_else(invalid_package)?;
     let parent = if parent.as_os_str().is_empty() {
@@ -158,28 +262,39 @@ pub(crate) fn write_package(
 
     if !destination.exists() {
         let staging = tempfile::tempdir_in(&parent).map_err(storage)?;
-        for (name, bytes) in [
-            (ORIGINAL, original),
-            (MARKDOWN, markdown.as_bytes()),
-            (MANIFEST, &metadata),
-            (SEAL, &digest),
-        ] {
+        for (name, bytes) in members {
             let mut file = File::create(staging.path().join(name)).map_err(storage)?;
             file.write_all(bytes).map_err(storage)?;
             file.sync_all().map_err(storage)?;
         }
-        sync_directory(staging.path())?;
+        sync(staging.path())?;
         context.check_cancelled().map_err(storage)?;
         match fs::rename(staging.path(), &destination) {
-            Ok(()) => sync_directory(&parent)?,
+            Ok(()) => {}
             Err(error) if !destination.exists() => return Err(storage(error)),
             Err(_) => {}
         }
     }
 
-    // Reuse an identical sealed package if registration was interrupted.
-    let (verified, _, _) = read_package(root, relative, &digest)?;
-    Ok(VerifiedPackage::new(verified, relative.to_owned(), digest))
+    let mut remaining = members.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+    let verified = match load_evidence_package(root, relative, digest, &mut remaining)? {
+        LoadedEvidencePackage::V1(manifest, ..) => {
+            VerifiedPackage::new(manifest, relative.to_owned(), *digest)
+        }
+        LoadedEvidencePackage::V2(manifest, _, directory) => {
+            let original =
+                read_bounded_file(&directory.join(ORIGINAL), &mut remaining).map_err(storage)?;
+            validate_original(&manifest.revision, &original)?;
+            VerifiedPackage::from_v2(manifest, relative.to_owned(), *digest)
+        }
+    };
+    // The installed name may survive an earlier sync error, or a concurrent
+    // writer may have created a parent. Sync every containing directory up
+    // through the configured root before giving the catalog a package.
+    for directory in parent.ancestors().take_while(|path| path.starts_with(root)) {
+        sync(directory)?;
+    }
+    Ok(verified)
 }
 
 fn sync_directory(path: &Path) -> Result<(), CatalogError> {
@@ -197,14 +312,130 @@ pub(crate) fn read_package(
     expected_digest: &[u8],
 ) -> Result<(PackageManifest, String, Vec<u8>), CatalogError> {
     let directory = resolve_directory(root, relative)?;
-    let metadata = read_member(&directory, MANIFEST)?;
+    let metadata = read_sealed_manifest(&directory, expected_digest, read_member)?;
+    read_v1_members(&directory, &metadata, read_member)
+}
+
+pub(crate) enum LoadedEvidencePackage {
+    V1(PackageManifest, String, Vec<u8>),
+    V2(PackageManifestV2, String, PathBuf),
+}
+
+impl LoadedEvidencePackage {
+    pub(crate) fn owner(&self) -> (&WorkspaceId, &SourceRevision, &RepresentationId) {
+        match self {
+            Self::V1(manifest, ..) => (
+                &manifest.workspace_id,
+                &manifest.revision,
+                &manifest.representation_id,
+            ),
+            Self::V2(manifest, ..) => (
+                &manifest.workspace_id,
+                &manifest.revision,
+                &manifest.representation_id,
+            ),
+        }
+    }
+}
+
+pub(crate) fn load_evidence_package(
+    root: &Path,
+    relative: &Path,
+    expected_digest: &[u8],
+    remaining: &mut u64,
+) -> Result<LoadedEvidencePackage, CatalogError> {
+    load_package_version(
+        root,
+        relative,
+        expected_digest,
+        remaining,
+        read_v1_members_bounded,
+    )
+}
+
+pub(crate) fn load_legacy_evidence_package(
+    root: &Path,
+    relative: &Path,
+    expected_digest: &[u8],
+    remaining: &mut u64,
+) -> Result<LoadedEvidencePackage, CatalogError> {
+    load_package_version(
+        root,
+        relative,
+        expected_digest,
+        remaining,
+        |directory, metadata, _| read_v1_members(directory, metadata, read_member),
+    )
+}
+
+fn load_package_version(
+    root: &Path,
+    relative: &Path,
+    expected_digest: &[u8],
+    remaining: &mut u64,
+    read_v1: impl FnOnce(
+        &Path,
+        &[u8],
+        &mut u64,
+    ) -> Result<(PackageManifest, String, Vec<u8>), CatalogError>,
+) -> Result<LoadedEvidencePackage, CatalogError> {
+    #[derive(Deserialize)]
+    struct Header {
+        schema_version: u32,
+    }
+
+    let directory = resolve_directory(root, relative)?;
+    let mut read = |directory: &Path, name: &str| {
+        read_bounded_file(&directory.join(name), remaining).map_err(storage)
+    };
+    let metadata = read_sealed_manifest(&directory, expected_digest, &mut read)?;
+    let header: Header = serde_json::from_slice(&metadata).map_err(storage)?;
+    match header.schema_version {
+        1 => {
+            let (manifest, markdown, original) = read_v1(&directory, &metadata, remaining)?;
+            Ok(LoadedEvidencePackage::V1(manifest, markdown, original))
+        }
+        2 => {
+            let manifest: PackageManifestV2 = serde_json::from_slice(&metadata).map_err(storage)?;
+            let markdown = String::from_utf8(read(&directory, MARKDOWN)?).map_err(storage)?;
+            manifest.validate_layout(&markdown).map_err(storage)?;
+            Ok(LoadedEvidencePackage::V2(manifest, markdown, directory))
+        }
+        _ => Err(invalid_package()),
+    }
+}
+
+fn read_v1_members_bounded(
+    directory: &Path,
+    metadata: &[u8],
+    remaining: &mut u64,
+) -> Result<(PackageManifest, String, Vec<u8>), CatalogError> {
+    read_v1_members(directory, metadata, |directory, name| {
+        read_bounded_file(&directory.join(name), remaining).map_err(storage)
+    })
+}
+
+fn read_sealed_manifest(
+    directory: &Path,
+    expected_digest: &[u8],
+    mut read: impl FnMut(&Path, &str) -> Result<Vec<u8>, CatalogError>,
+) -> Result<Vec<u8>, CatalogError> {
+    let metadata = read(directory, MANIFEST)?;
     let digest = Sha256::digest(&metadata);
-    if digest.as_slice() != expected_digest || read_member(&directory, SEAL)? != digest.as_slice() {
+    if digest.as_slice() != expected_digest || read(directory, SEAL)? != digest.as_slice() {
         return Err(invalid_package());
     }
-    let manifest: PackageManifest = serde_json::from_slice(&metadata).map_err(storage)?;
-    let original = read_member(&directory, ORIGINAL)?;
-    let markdown = String::from_utf8(read_member(&directory, MARKDOWN)?).map_err(storage)?;
+    Ok(metadata)
+}
+
+fn read_v1_members(
+    directory: &Path,
+    metadata: &[u8],
+    mut read: impl FnMut(&Path, &str) -> Result<Vec<u8>, CatalogError>,
+) -> Result<(PackageManifest, String, Vec<u8>), CatalogError> {
+    let manifest: PackageManifest = serde_json::from_slice(metadata).map_err(storage)?;
+    let original = read(directory, ORIGINAL)?;
+    let markdown = String::from_utf8(read(directory, MARKDOWN)?).map_err(storage)?;
     if original.len() as u64 != manifest.revision.byte_len
         || Sha256::digest(&original).as_slice() != manifest.revision.sha256
         || Sha256::digest(markdown.as_bytes()).as_slice() != manifest.markdown_sha256
@@ -216,6 +447,40 @@ pub(crate) fn read_package(
         _ => return Err(invalid_package()),
     }
     Ok((manifest, markdown, original))
+}
+
+fn read_bounded_file(path: &Path, remaining: &mut u64) -> Result<Vec<u8>, IntakeError> {
+    if !fs::symlink_metadata(path)
+        .map_err(IntakeError::Io)?
+        .is_file()
+    {
+        return Err(IntakeError::InvalidInput(
+            "invalid retained package member".into(),
+        ));
+    }
+    let mut file = File::open(path).map_err(IntakeError::Io)?;
+    let size = file.metadata().map_err(IntakeError::Io)?.len();
+    let budget = remaining
+        .checked_sub(size)
+        .ok_or(IntakeError::LimitExceeded {
+            resource: "citation bytes",
+        })?;
+    let length = usize::try_from(size).map_err(|_| IntakeError::LimitExceeded {
+        resource: "citation bytes",
+    })?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|error| IntakeError::Io(io::Error::other(error)))?;
+    bytes.resize(length, 0);
+    file.read_exact(&mut bytes).map_err(IntakeError::Io)?;
+    if file.metadata().map_err(IntakeError::Io)?.len() != size {
+        return Err(IntakeError::InvalidInput(
+            "retained package member changed while reading".into(),
+        ));
+    }
+    *remaining = budget;
+    Ok(bytes)
 }
 
 fn validate_v1_mapping(
@@ -299,6 +564,7 @@ fn slice_source(original: &str, span: SourceByteSpan) -> Option<&str> {
     original.get(usize::try_from(span.start()).ok()?..usize::try_from(span.end()).ok()?)
 }
 
+#[cfg(test)]
 fn build(
     workspace_id: &WorkspaceId,
     revision: &SourceRevision,
@@ -306,6 +572,18 @@ fn build(
     original: &[u8],
     context: &ParseContext<'_>,
 ) -> Result<(PackageManifest, String), CatalogError> {
+    let (manifest, rendered) =
+        build_text(workspace_id, revision, representation_id, original, context)?;
+    Ok((manifest, rendered.markdown))
+}
+
+fn build_text(
+    workspace_id: &WorkspaceId,
+    revision: &SourceRevision,
+    representation_id: &RepresentationId,
+    original: &[u8],
+    context: &ParseContext<'_>,
+) -> Result<(PackageManifest, render::RenderedText), CatalogError> {
     context.check_cancelled().map_err(storage)?;
     if original.len() as u64 > context.max_input_bytes
         || original.len() > context.max_buffered_text_bytes
@@ -314,11 +592,7 @@ fn build(
             resource: "package input bytes",
         }));
     }
-    if original.len() as u64 != revision.byte_len
-        || Sha256::digest(original).as_slice() != revision.sha256
-    {
-        return Err(invalid_package());
-    }
+    validate_original(revision, original)?;
     let mut input = original;
     let mut events = Vec::new();
     let outcome = dispatch_intake(
@@ -353,9 +627,18 @@ fn build(
         blocks: Vec::new(),
         anchors: Vec::new(),
     };
-    let markdown = render::render(&mut manifest, original_text, events)?;
-    manifest.markdown_sha256 = Sha256::digest(markdown.as_bytes()).into();
-    Ok((manifest, markdown))
+    let rendered = render::render(&mut manifest, original_text, events)?;
+    manifest.markdown_sha256 = Sha256::digest(rendered.markdown.as_bytes()).into();
+    Ok((manifest, rendered))
+}
+
+fn validate_original(revision: &SourceRevision, original: &[u8]) -> Result<(), CatalogError> {
+    if original.len() as u64 != revision.byte_len
+        || Sha256::digest(original).as_slice() != revision.sha256
+    {
+        return Err(invalid_package());
+    }
+    Ok(())
 }
 
 impl crate::DocumentSink for Vec<IntakeEvent> {
@@ -365,6 +648,35 @@ impl crate::DocumentSink for Vec<IntakeEvent> {
     }
 }
 
+pub(crate) fn validate_citation_selection(
+    manifest: &PackageManifest,
+    markdown: &str,
+    id: AnchorId,
+    selection: MarkdownByteSpan,
+) -> Result<(), CatalogError> {
+    let anchor = manifest
+        .anchors
+        .iter()
+        .find(|anchor| anchor.id == id)
+        .ok_or(CatalogError::InvalidBinding)?;
+    if selection.is_empty()
+        || selection.slice(markdown).is_none()
+        || !anchor.markdown.contains(selection)
+        || !(anchor_has_opaque_region(anchor)
+            || anchor
+                .runs
+                .iter()
+                .any(|run| run.markdown.overlaps(selection)))
+    {
+        return Err(CatalogError::InvalidBinding);
+    }
+    Ok(())
+}
+
+fn anchor_has_opaque_region(anchor: &PackageAnchor) -> bool {
+    anchor.runs.is_empty() && matches!(anchor.source, FragmentSource::Region(_))
+}
+
 pub(crate) fn select(
     manifest: &PackageManifest,
     markdown: &str,
@@ -372,23 +684,33 @@ pub(crate) fn select(
     id: AnchorId,
     selection: Option<MarkdownByteSpan>,
 ) -> Result<Vec<(FragmentSource, Vec<u8>)>, CatalogError> {
+    v1_source_selections(manifest, markdown, id, selection, true)?
+        .into_iter()
+        .map(|(_, source)| Ok((source, slice_original(original, source)?.to_vec())))
+        .collect()
+}
+
+fn v1_source_selections(
+    manifest: &PackageManifest,
+    markdown: &str,
+    id: AnchorId,
+    selection: Option<MarkdownByteSpan>,
+    merge_across_gaps: bool,
+) -> Result<Vec<(Vec<MarkdownByteSpan>, FragmentSource)>, CatalogError> {
     let anchor = manifest
         .anchors
         .iter()
         .find(|anchor| anchor.id == id)
         .ok_or_else(invalid_package)?;
-    let mut fragments: Vec<FragmentSource> = Vec::new();
+    let mut fragments: Vec<(Vec<MarkdownByteSpan>, FragmentSource)> = Vec::new();
     if let Some(selection) = selection {
         if selection.slice(markdown).is_none() || !contains_markdown(anchor.markdown, selection) {
             return Err(invalid_package());
         }
         // V1 represents source-backed opaque markup (including a footnote
         // use) by a region anchor without selectable child runs.
-        if selection.start() < selection.end()
-            && anchor.runs.is_empty()
-            && matches!(anchor.source, FragmentSource::Region(_))
-        {
-            fragments.push(anchor.source);
+        if !selection.is_empty() && anchor_has_opaque_region(anchor) {
+            fragments.push((vec![selection], anchor.source));
         }
         for run in &anchor.runs {
             let start = selection.start().max(run.markdown.start());
@@ -408,29 +730,126 @@ pub(crate) fn select(
                 }
                 other => other,
             };
-            if let Some(FragmentSource::Verbatim(previous)) = fragments.last_mut()
-                && let FragmentSource::Verbatim(next) = mapped
-                && previous.end() == next.start()
+            let selected = MarkdownByteSpan::from_ordered(start, end);
+            if let Some((ranges, source)) = fragments.last_mut()
+                && (merge_across_gaps || ranges.last().is_some_and(|range| range.end() == start))
             {
-                *previous = source_span(previous.start(), next.end(), manifest.revision.byte_len)?;
-            } else if fragments.last() != Some(&mapped) {
-                fragments.push(mapped);
+                if let (FragmentSource::Verbatim(previous), FragmentSource::Verbatim(next)) =
+                    (*source, mapped)
+                    && previous.end() == next.start()
+                {
+                    *source = FragmentSource::Verbatim(source_span(
+                        previous.start(),
+                        next.end(),
+                        manifest.revision.byte_len,
+                    )?);
+                    ranges.push(selected);
+                    continue;
+                }
+                if *source == mapped {
+                    ranges.push(selected);
+                    continue;
+                }
             }
+            fragments.push((vec![selected], mapped));
         }
     } else {
-        fragments.push(anchor.source);
+        fragments.push((vec![anchor.markdown], anchor.source));
     }
+    Ok(fragments)
+}
 
-    fragments
-        .into_iter()
-        .map(|source| {
-            let span = source.span();
-            let bytes = original
-                .get(span.start() as usize..span.end() as usize)
-                .ok_or_else(invalid_package)?;
-            Ok((source, bytes.to_vec()))
-        })
-        .collect()
+pub(crate) fn select_v1_rich(
+    manifest: &PackageManifest,
+    markdown: &str,
+    original: &[u8],
+    id: AnchorId,
+    selection: Option<MarkdownByteSpan>,
+    limits: &EvidenceReadLimits,
+    remaining: u64,
+) -> Result<CitationEvidence, CatalogError> {
+    let extent = manifest
+        .anchors
+        .iter()
+        .find(|anchor| anchor.id == id)
+        .ok_or_else(invalid_package)?
+        .markdown;
+    let selection = selection.unwrap_or(extent);
+    let selected = v1_source_selections(manifest, markdown, id, Some(selection), false)?;
+    let mut output_bytes = 0_u64;
+    let mut fragments = Vec::new();
+    let mut gaps = Vec::new();
+    let mut cursor = selection.start();
+    let projected = std::str::from_utf8(original).map_err(storage)?;
+    for (ranges, native) in selected {
+        for range in &ranges {
+            if cursor < range.start() {
+                gaps.push(unmapped(cursor, range.start()));
+            }
+            cursor = range.end();
+        }
+        let bytes = slice_original(original, native)?;
+        output_bytes = output_bytes
+            .checked_add(bytes.len() as u64)
+            .filter(|bytes| *bytes <= limits.max_output_bytes)
+            .ok_or_else(|| evidence_limit("citation output bytes"))?;
+        if output_bytes > remaining {
+            return Err(evidence_limit("citation bytes"));
+        }
+        let precision = match native {
+            FragmentSource::Verbatim(_) => EvidencePrecision::Exact,
+            FragmentSource::Decoded(_) => EvidencePrecision::Decoded,
+            FragmentSource::Region(_) => EvidencePrecision::Region,
+        };
+        let span = native.span();
+        fragments.push(EvidenceFragment {
+            markdown: ranges,
+            location: NativeContainer {
+                id: NativeContainerId(0),
+                artifact: ArtifactId::Original,
+                locator: NativeLocator {
+                    scheme: "rustybrain/source-text".into(),
+                    version: 1,
+                    address: serde_json::Value::Null,
+                },
+            },
+            text_bytes: Some(
+                TextByteSpan::new(span.start(), span.end(), projected)
+                    .ok_or_else(invalid_package)?,
+            ),
+            precision,
+            payload: EvidencePayload {
+                media_type: "text/plain; charset=utf-8".into(),
+                bytes: bytes.to_vec(),
+            },
+        });
+    }
+    if cursor < selection.end() {
+        gaps.push(unmapped(cursor, selection.end()));
+    }
+    Ok(CitationEvidence {
+        selection: Some(selection),
+        fragments,
+        gaps,
+    })
+}
+
+fn unmapped(start: u64, end: u64) -> EvidenceGap {
+    EvidenceGap {
+        markdown: MarkdownByteSpan::from_ordered(start, end),
+        kind: EvidenceGapKind::Unmapped,
+    }
+}
+
+fn slice_original(original: &[u8], source: FragmentSource) -> Result<&[u8], CatalogError> {
+    let span = source.span();
+    original
+        .get(span.start() as usize..span.end() as usize)
+        .ok_or_else(invalid_package)
+}
+
+fn evidence_limit(resource: &'static str) -> CatalogError {
+    storage(IntakeError::LimitExceeded { resource })
 }
 
 fn read_member(directory: &Path, name: &str) -> Result<Vec<u8>, CatalogError> {

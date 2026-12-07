@@ -1,4 +1,7 @@
 use super::*;
+mod docx_import;
+mod markdown_import;
+mod native;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use std::{
     cell::Cell,
@@ -13,10 +16,16 @@ static TEST_DATABASE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_catalog.sql");
 const REVISION_IDENTITY_MIGRATION: &str =
     include_str!("../../migrations/0002_source_revision_identity.sql");
+const CITATION_SELECTION_MIGRATION: &str =
+    include_str!("../../migrations/0003_citation_selection.sql");
 
 async fn migrate(pool: &MySqlPool) {
     sqlx::raw_sql(INITIAL_SCHEMA).execute(pool).await.unwrap();
     migrate_revision_identity(pool).await;
+    sqlx::raw_sql(CITATION_SELECTION_MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn migrate_revision_identity(pool: &MySqlPool) {
@@ -323,7 +332,7 @@ async fn exercise_catalog(options: MySqlConnectOptions) {
             &reader,
             &finance,
             &finance_citation,
-            async |anchor, directory, digest| {
+            async |anchor, directory, digest, _| {
                 let manifest = catalog.read_manifest(&directory, &digest).await?;
                 catalog
                     .revoke_action(
@@ -422,7 +431,7 @@ fn fixture(
 }
 
 const PLAIN_INPUT: &[u8] = "A!B\r\ncafé\r\n".as_bytes();
-const MARKDOWN_INPUT: &[u8] = b"> A &#42; B\n";
+const MARKDOWN_INPUT: &[u8] = b"> A &#42; B\n\n[label][id]\n\n[id]: /first\n[id]: /second\n";
 
 #[tokio::test]
 #[ignore = "requires a disposable MariaDB server"]
@@ -743,27 +752,66 @@ async fn exercise_package_restart(options: MySqlConnectOptions) {
             .await
             .unwrap();
         assert_eq!(retried.anchor_ids(), package.anchor_ids());
-        let manifest: PackageManifest = serde_json::from_slice(
-            &fs::read(root.join(&package.relative_directory).join("manifest.json")).unwrap(),
-        )
-        .unwrap();
-        let anchor = if name.ends_with(".txt") {
-            &manifest.anchors[0]
+        let metadata =
+            fs::read(root.join(&package.relative_directory).join("manifest.json")).unwrap();
+        let rendered =
+            fs::read_to_string(root.join(&package.relative_directory).join("content.md")).unwrap();
+        let (anchor_id, selection) = if name.ends_with(".txt") {
+            let manifest: PackageManifest = serde_json::from_slice(&metadata).unwrap();
+            let anchor = &manifest.anchors[0];
+            let unicode_anchor = manifest
+                .anchors
+                .iter()
+                .find(|anchor| anchor.markdown.start() <= 8 && anchor.markdown.end() >= 9)
+                .unwrap();
+            for (anchor_id, start, end, coordinates) in [
+                (anchor.id, 1, 2, rendered.as_str()),   // generated backslash
+                (anchor.id, 2, 2, rendered.as_str()),   // empty
+                (anchor.id, 0, 5, rendered.as_str()),   // outside the anchor
+                (unicode_anchor.id, 8, 9, "123456789"), // splits the UTF-8 encoding of é
+            ] {
+                assert!(matches!(
+                    catalog
+                        .issue_citation_for_selection(
+                            &owner,
+                            &library,
+                            &revision.source_id,
+                            &revision.revision_id,
+                            &representation,
+                            CitationSelection {
+                                anchor_id,
+                                markdown: MarkdownByteSpan::new(start, end, coordinates).unwrap()
+                            },
+                        )
+                        .await,
+                    Err(CatalogError::InvalidBinding)
+                ));
+            }
+            (anchor.id, MarkdownByteSpan::new(2, 4, &rendered).unwrap())
         } else {
-            manifest.anchors.iter().find(|anchor| matches!(
-                anchor.source, FragmentSource::Decoded(span) if &original[span.start() as usize..span.end() as usize] == b"&#42;"
-            )).unwrap()
+            let manifest: crate::PackageManifestV2 = serde_json::from_slice(&metadata).unwrap();
+            assert_eq!(manifest.schema_version, 2);
+            let selection = MarkdownByteSpan::new(4, 9, &rendered).unwrap();
+            let anchor = manifest
+                .anchors
+                .iter()
+                .find(|anchor| anchor.markdown.is_some_and(|span| span.contains(selection)))
+                .unwrap();
+            (anchor.id, selection)
         };
-        assert!(package.anchor_ids().contains(&anchor.id));
+        assert!(package.anchor_ids().contains(&anchor_id));
         citations.push(
             catalog
-                .issue_citation(
+                .issue_citation_for_selection(
                     &owner,
                     &library,
                     &revision.source_id,
                     &revision.revision_id,
                     &representation,
-                    anchor.id,
+                    CitationSelection {
+                        anchor_id,
+                        markdown: selection,
+                    },
                 )
                 .await
                 .unwrap(),
@@ -839,6 +887,72 @@ async fn package_inspector_restart_child() {
     assert_eq!((run.markdown.start(), run.markdown.end()), (2, 4));
     assert_eq!((run.source.span().start(), run.source.span().end()), (1, 3));
     let plain_text = "A\\!B\ncafé";
+    let (_, relative, _, _) = catalog
+        .citation_location(&reader, &library, &plain)
+        .await
+        .unwrap();
+    let inspected_bytes: u64 = ["manifest.json", "seal", "original.bin", "content.md"]
+        .iter()
+        .map(|member| {
+            fs::metadata(root.join(&relative).join(member))
+                .unwrap()
+                .len()
+        })
+        .sum();
+    let limits = EvidenceReadLimits {
+        max_total_bytes: inspected_bytes + 2,
+        max_output_bytes: 2,
+        max_buffered_text_bytes: 4096,
+    };
+    let rich = catalog
+        .resolve_citation_evidence(&reader, &library, &plain, None, &limits)
+        .await
+        .unwrap();
+    assert_eq!(rich.selection, MarkdownByteSpan::new(2, 4, plain_text));
+    assert_eq!(rich.fragments[0].payload.bytes, b"!B");
+    assert_eq!(rich.fragments[0].precision, crate::EvidencePrecision::Exact);
+    for (limits, expected_resource) in [
+        (
+            EvidenceReadLimits {
+                max_total_bytes: inspected_bytes - 1,
+                ..limits
+            },
+            "citation bytes",
+        ),
+        (
+            EvidenceReadLimits {
+                max_total_bytes: inspected_bytes + 1,
+                ..limits
+            },
+            "citation bytes",
+        ),
+        (
+            EvidenceReadLimits {
+                max_output_bytes: 1,
+                ..limits
+            },
+            "citation output bytes",
+        ),
+    ] {
+        assert!(matches!(
+            catalog.resolve_citation_evidence(&reader, &library, &plain, None, &limits).await,
+            Err(CitationEvidenceError::Catalog(CatalogError::Storage(error)))
+                if matches!(error.downcast_ref::<crate::IntakeError>(),
+                    Some(crate::IntakeError::LimitExceeded { resource }) if *resource == expected_resource)
+        ));
+    }
+    assert_eq!(
+        catalog
+            .open_evidence(&reader, &library, &plain, None)
+            .await
+            .unwrap(),
+        [(
+            FragmentSource::Verbatim(
+                crate::SourceByteSpan::new(1, 3, PLAIN_INPUT.len() as u64).unwrap()
+            ),
+            b"!B".to_vec(),
+        )],
+    );
     let selection = MarkdownByteSpan::new(3, 4, plain_text).unwrap();
     assert_eq!(
         catalog
@@ -852,32 +966,56 @@ async fn package_inspector_restart_child() {
             b"B".to_vec()
         )],
     );
-    let generated = MarkdownByteSpan::new(1, 2, plain_text).unwrap();
-    assert!(
-        catalog
-            .open_evidence(&reader, &library, &plain, Some(generated))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    for (start, end) in [(0, 4), (0, 1), (1, 2), (3, 3)] {
+        let range = MarkdownByteSpan::new(start, end, plain_text).unwrap();
+        assert!(matches!(
+            catalog
+                .open_evidence(&reader, &library, &plain, Some(range))
+                .await,
+            Err(CatalogError::InvalidBinding)
+        ));
+    }
 
     let (entity_anchor, manifest) = catalog
         .read_citation_manifest(&reader, &library, &markdown)
         .await
         .unwrap();
-    let manifest: PackageManifest = serde_json::from_slice(&manifest).unwrap();
-    let run = &manifest
+    let manifest: crate::PackageManifestV2 = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest.schema_version, 2);
+    let entity = manifest
         .anchors
         .iter()
         .find(|anchor| anchor.id == entity_anchor)
-        .unwrap()
-        .runs[0];
-    assert_eq!((run.visible.start(), run.visible.end()), (2, 3));
-    let entity = run.markdown;
-    assert_eq!((entity.start(), entity.end()), (4, 9));
+        .unwrap();
+    assert!(entity.runs.iter().any(|run| matches!(
+        run,
+        crate::EvidenceRun::Whole {
+            markdown: Some(markdown), visible: Some(visible), precision: crate::EvidencePrecision::Decoded, ..
+        } if (markdown.start(), markdown.end(), visible.start(), visible.end()) == (4, 9, 2, 3)
+    )));
+    let definition = manifest
+        .blocks
+        .iter()
+        .flat_map(|block| &block.inline)
+        .find_map(|inline| {
+            if let crate::InlineAnnotation::Markup {
+                markup: crate::InlineMarkup::Link(crate::LinkTarget::Reference { definition, .. }),
+                ..
+            } = inline
+            {
+                Some(*definition)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert!(matches!(
+        &manifest.blocks.iter().find(|block| block.id == definition).unwrap().kind,
+        crate::BlockKind::LinkDefinition { destination, .. } if destination == "/first"
+    ));
     assert_eq!(
         catalog
-            .open_evidence(&reader, &library, &markdown, Some(entity))
+            .open_evidence(&reader, &library, &markdown, None)
             .await
             .unwrap(),
         [(
@@ -898,9 +1036,7 @@ async fn package_inspector_restart_child() {
         .await
         .unwrap();
     assert!(matches!(
-        catalog
-            .open_evidence(&reader, &library, &plain, Some(selection))
-            .await,
+        catalog.open_evidence(&reader, &library, &plain, None).await,
         Err(CatalogError::Unavailable)
     ));
     assert_eq!(
@@ -965,15 +1101,16 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
         let package = VerifiedPackage::new(manifest, relative.to_owned(), digest);
         seed_legacy_package(&pool, &package).await;
         legacy_packages.push(package);
-        let citation = catalog
-            .issue_citation(
-                &owner,
-                &library,
-                &citation_revision.source_id,
-                &citation_revision.revision_id,
-                &representation,
-                anchor,
-            )
+        let citation = CitationId(format!("frozen-{directory}"));
+        sqlx::query("INSERT INTO citation_bindings VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(citation.0.as_bytes())
+            .bind(owner.workspace_id.0.as_bytes())
+            .bind(library.0.as_bytes())
+            .bind(citation_revision.source_id.0.as_bytes())
+            .bind(citation_revision.revision_id.0.as_bytes())
+            .bind(representation.0.as_bytes())
+            .bind(anchor.0)
+            .execute(&pool)
             .await
             .unwrap();
         let selection = MarkdownByteSpan::new(range.start, range.end, &markdown).unwrap();
@@ -1014,6 +1151,10 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
     seed_legacy_package(&pool, &unambiguous).await;
 
     migrate_revision_identity(&pool).await;
+    sqlx::raw_sql(CITATION_SELECTION_MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
     // Both frozen packages use the same legacy revision ID with different
     // originals. Preserve their citations and refuse to pin either original.
     for package in &legacy_packages {

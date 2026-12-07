@@ -90,7 +90,7 @@ fn docx(body: &str, styles: Option<&str>) -> Vec<u8> {
     archive(&members)
 }
 
-fn archive(members: &[(&str, &str)]) -> Vec<u8> {
+fn archive<T: AsRef<[u8]>>(members: &[(&str, T)]) -> Vec<u8> {
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, contents) in members {
         archive
@@ -99,7 +99,7 @@ fn archive(members: &[(&str, &str)]) -> Vec<u8> {
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
             )
             .unwrap();
-        archive.write_all(contents.as_bytes()).unwrap();
+        archive.write_all(contents.as_ref()).unwrap();
     }
     archive.finish().unwrap().into_inner()
 }
@@ -372,6 +372,110 @@ fn docx_budget_charges_expansion_across_metadata_and_main_part() {
         DocxAdapter
             .project(&original, VERSION, &context(), &limits)
             .unwrap();
+    }
+}
+
+#[test]
+fn docx_rejects_oversized_xml_text_before_trimming_or_retaining_it() {
+    let mut context = context();
+    context.max_buffered_text_bytes = 2;
+    let valid = docx("<w:p><w:r><w:t>OK</w:t></w:r></w:p>", None);
+    assert_eq!(
+        DocxAdapter
+            .project(&valid, VERSION, &context, &limits())
+            .unwrap()
+            .paragraphs[0]
+            .text,
+        "OK"
+    );
+    let encoded = docx("<w:p><w:r><w:t>&amp;K</w:t></w:r></w:p>", None);
+    assert_eq!(
+        DocxAdapter
+            .project(&encoded, VERSION, &context, &limits())
+            .unwrap()
+            .paragraphs[0]
+            .text,
+        "&K"
+    );
+    for value in [
+        format!("{}OK", " ".repeat(32768)),
+        "x".repeat(32770),
+        format!("<![CDATA[{}OK]]>", " ".repeat(32768)),
+        "&#32;".repeat(6554),
+    ] {
+        let original = docx(&format!("<w:p><w:r><w:t>{value}</w:t></w:r><w:p/>"), None);
+        assert!(matches!(
+            DocxAdapter.project(&original, VERSION, &context, &limits()),
+            Err(IntakeError::LimitExceeded {
+                resource: "buffered text bytes"
+            })
+        ));
+    }
+}
+
+#[test]
+fn docx_live_text_budget_handles_utf16_in_both_byte_orders() {
+    let relationships = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let document = r#"<?xml version="1.0" encoding="UTF-16"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>🦀</w:t></w:r></w:p></w:body></w:document>"#;
+    for little_endian in [false, true] {
+        let mut encoded = Vec::new();
+        for unit in std::iter::once(0xfeff).chain(document.encode_utf16()) {
+            encoded.extend(if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        let original = archive(&[
+            ("_rels/.rels", relationships.as_slice()),
+            ("word/document.xml", encoded.as_slice()),
+        ]);
+        let mut context = context();
+        context.max_buffered_text_bytes = 4;
+        let parsed = DocxAdapter
+            .project(&original, VERSION, &context, &limits())
+            .unwrap();
+        assert_eq!(parsed.paragraphs[0].text, "🦀");
+        context.max_buffered_text_bytes = 3;
+        assert!(matches!(
+            DocxAdapter.project(&original, VERSION, &context, &limits()),
+            Err(IntakeError::LimitExceeded {
+                resource: "buffered text bytes"
+            })
+        ));
+    }
+}
+
+#[test]
+fn docx_numeric_references_ignore_leading_zeroes_at_the_decoded_byte_limit() {
+    let zeroes = "0".repeat(32_768);
+    for (spelling, expected) in [
+        (format!("&#{zeroes}65;"), "A"),
+        (format!("&#x{zeroes}41;"), "A"),
+        (format!("&#{zeroes}129408;"), "🦀"),
+        (format!("&#x{zeroes}1F980;"), "🦀"),
+    ] {
+        let original = docx(
+            &format!("<w:p><w:r><w:t>{spelling}</w:t></w:r></w:p>"),
+            None,
+        );
+        let mut context = context();
+        context.max_buffered_text_bytes = expected.len();
+        assert_eq!(
+            DocxAdapter
+                .project(&original, VERSION, &context, &limits())
+                .unwrap()
+                .paragraphs[0]
+                .text,
+            expected,
+        );
+        context.max_buffered_text_bytes -= 1;
+        assert!(matches!(
+            DocxAdapter.project(&original, VERSION, &context, &limits()),
+            Err(IntakeError::LimitExceeded {
+                resource: "buffered text bytes"
+            })
+        ));
     }
 }
 

@@ -9,12 +9,20 @@ mod markdown_adapter;
 mod package;
 mod plain_text_adapter;
 
-pub use catalog::{AnchorId, CatalogError, MariaDbCatalog, RepresentationId, VerifiedPackage};
+pub use catalog::{
+    AnchorId, CatalogError, CitationSelection, MariaDbCatalog, RepresentationId, VerifiedPackage,
+};
 pub use docx_adapter::{
     DocxAdapter, DocxBodyCoverage, DocxBodySpan, DocxCapability, DocxCoverage, DocxInline,
     DocxLimits, DocxParagraph, DocxProjection, DocxProjectionVersion,
 };
-pub use evidence::{DocxParagraphByteSpan, DocxTextLocator, EvidenceLocation, ResolvedEvidence};
+pub use evidence::{
+    ArtifactId, CitationEvidence, CitationEvidenceError, DocxParagraphByteSpan, DocxTextLocator,
+    EvidenceFragment, EvidenceGap, EvidenceGapKind, EvidenceLocation, EvidenceOperation,
+    EvidencePayload, EvidencePrecision, EvidenceReadLimits, EvidenceRun, EvidenceTarget,
+    NativeContainer, NativeContainerId, NativeEvidenceResolver, NativeLocator, PackageAnchorV2,
+    ResolvedEvidence, TextByteSpan,
+};
 pub use intake::{
     BlockKind, BlockStart, Coverage, Diagnostic, DocumentAdapter, DocumentSink, FragmentSource,
     InlineContent, InlineFragment, InlineMarkup, IntakeEvent, IntakeOutcome, LinkTarget,
@@ -23,7 +31,9 @@ pub use intake::{
 pub use library::{Caller, CitationId, LibraryAction, PrincipalId, WorkspaceId};
 pub use markdown_adapter::MarkdownAdapter;
 pub use package::{
-    MarkdownByteSpan, PackageAnchor, PackageBlock, PackageManifest, SelectionRun, VisibleByteSpan,
+    CoverageScope, CoverageState, InlineAnnotation, MarkdownByteSpan, PackageAnchor,
+    PackageArtifact, PackageBlock, PackageBlockV2, PackageManifest, PackageManifestV2,
+    PackageReport, SelectionRun, VisibleByteSpan,
 };
 pub use plain_text_adapter::PlainTextAdapter;
 use std::{error::Error, fmt, io};

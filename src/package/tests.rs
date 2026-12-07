@@ -69,7 +69,59 @@ fn context() -> ParseContext<'static> {
 }
 
 #[test]
-fn package_seal_preserves_complex_markdown_and_refuses_a_changed_member() {
+fn package_installation_retries_directory_sync_after_rename() {
+    let original = b"March: 10";
+    let revision = fixture_revision("note.txt", original);
+    let workspace = WorkspaceId("workspace".into());
+    let representation = RepresentationId("text".into());
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let relative = scoped_package_path(
+        &root,
+        &workspace,
+        &revision.library_id,
+        Path::new("new-folder/package"),
+    )
+    .unwrap();
+    let destination = root.join(&relative);
+    let parent = destination.parent().unwrap();
+    let scope = parent.parent().unwrap();
+    let context = context();
+    let (manifest, markdown) =
+        build(&workspace, &revision, &representation, original, &context).unwrap();
+    let metadata = serde_json::to_vec(&manifest).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&metadata).into();
+    let members = [
+        (ORIGINAL, original.as_slice()),
+        (MARKDOWN, markdown.as_bytes()),
+        (MANIFEST, metadata.as_slice()),
+        (SEAL, digest.as_slice()),
+    ];
+
+    // This sync runs after rename. The sealed directory remains available
+    // for retry, but installation must return an error to the caller.
+    let failed = install_package(&root, &relative, &digest, members, &context, |directory| {
+        if directory == parent {
+            assert!(destination.join(SEAL).is_file());
+            return Err(storage(io::Error::other("injected parent sync failure")));
+        }
+        sync_directory(directory)
+    });
+    assert!(matches!(failed, Err(CatalogError::Storage(error))
+        if error.to_string() == "injected parent sync failure"));
+
+    let mut synced = Vec::new();
+    let retry = install_package(&root, &relative, &digest, members, &context, |directory| {
+        synced.push(directory.to_owned());
+        sync_directory(directory)
+    })
+    .unwrap();
+    assert_eq!(synced, [parent.to_owned(), scope.to_owned(), root]);
+    assert_eq!(retry.anchor_ids(), [AnchorId(1)]);
+}
+
+#[test]
+fn v1_package_seal_preserves_complex_markdown_and_refuses_a_changed_member() {
     let source = include_bytes!("../../tests/fixtures/markdown/full.md");
     let revision = fixture_revision("full.md", source);
     let workspace = WorkspaceId("workspace".into());
@@ -77,7 +129,7 @@ fn package_seal_preserves_complex_markdown_and_refuses_a_changed_member() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
     let relative = Path::new("package");
-    let package = write_package(
+    let package = write_v1_package(
         &root,
         relative,
         &workspace,
@@ -115,6 +167,71 @@ fn package_seal_preserves_complex_markdown_and_refuses_a_changed_member() {
 }
 
 #[test]
+fn published_markdown_v2_seals_repository_markdown_and_the_full_syntax_fixture() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    for (name, original) in [
+        (
+            "full.md",
+            include_bytes!("../../tests/fixtures/markdown/full.md").as_slice(),
+        ),
+        ("README.md", include_bytes!("../../README.md").as_slice()),
+    ] {
+        let revision = fixture_revision(name, original);
+        let relative = Path::new(name);
+        let package = write_package(
+            &root,
+            relative,
+            &WorkspaceId("workspace".into()),
+            &revision,
+            &RepresentationId("text".into()),
+            original,
+            &context(),
+        )
+        .unwrap();
+        assert!(!package.anchor_ids().is_empty());
+        let manifest: PackageManifestV2 =
+            serde_json::from_slice(&fs::read(root.join(relative).join(MANIFEST)).unwrap()).unwrap();
+        assert_eq!(manifest.schema_version, 2);
+        assert_eq!(manifest.revision, revision);
+        assert!(!manifest.blocks.is_empty());
+    }
+}
+
+#[test]
+fn identical_markdown_v1_retry_keeps_the_installed_seal() {
+    let original = b"# Original\n\nOrdinary text.\n";
+    let revision = fixture_revision("historical.md", original);
+    let workspace = WorkspaceId("workspace".into());
+    let representation = RepresentationId("history".into());
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let relative = Path::new("original");
+    write_v1_package(
+        &root,
+        relative,
+        &workspace,
+        &revision,
+        &representation,
+        original,
+        &context(),
+    )
+    .unwrap();
+    let old_seal = fs::read(root.join(relative).join(SEAL)).unwrap();
+    write_package(
+        &root,
+        relative,
+        &workspace,
+        &revision,
+        &representation,
+        original,
+        &context(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join(relative).join(SEAL)).unwrap(), old_seal);
+}
+
+#[test]
 fn sealed_ranges_map_around_generated_punctuation() {
     let source = "A!B\r\ncafé\r\n".as_bytes();
     let revision = fixture_revision("plain.txt", source);
@@ -146,6 +263,30 @@ fn sealed_ranges_map_around_generated_punctuation() {
         select(&manifest, &markdown, source, anchor.id, None).unwrap(),
         [(anchor.source, b"A!B".to_vec())],
     );
+    let rich = select_v1_rich(
+        &manifest,
+        &markdown,
+        source,
+        anchor.id,
+        None,
+        &EvidenceReadLimits {
+            max_total_bytes: 3,
+            max_output_bytes: 3,
+            max_buffered_text_bytes: 0,
+        },
+        3,
+    )
+    .unwrap();
+    assert_eq!(rich.fragments.len(), 2);
+    assert_eq!(rich.fragments[0].payload.bytes, b"A");
+    assert_eq!(rich.fragments[1].payload.bytes, b"!B");
+    assert_eq!(
+        rich.gaps,
+        [EvidenceGap {
+            markdown: generated,
+            kind: EvidenceGapKind::Unmapped
+        }]
+    );
 }
 
 #[test]
@@ -157,7 +298,7 @@ fn v1_reader_selects_a_sealed_footnote_region_without_the_producing_profile() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
     let relative = Path::new("package");
-    write_package(
+    write_v1_package(
         &root,
         relative,
         &workspace,
@@ -225,4 +366,18 @@ fn verifier_rejects_overlapping_selection_runs_even_with_a_matching_seal() {
     fs::write(directory.join(MANIFEST), metadata).unwrap();
     fs::write(directory.join(SEAL), digest).unwrap();
     assert!(read_package(&root, relative, &digest).is_err());
+}
+
+fn write_v1_package(
+    root: &Path,
+    relative: &Path,
+    workspace: &WorkspaceId,
+    revision: &SourceRevision,
+    representation: &RepresentationId,
+    original: &[u8],
+    context: &ParseContext<'_>,
+) -> Result<VerifiedPackage, CatalogError> {
+    let (manifest, markdown) = build(workspace, revision, representation, original, context)?;
+    let metadata = serde_json::to_vec(&manifest).map_err(storage)?;
+    write_sealed(root, relative, original, &markdown, &metadata, context)
 }

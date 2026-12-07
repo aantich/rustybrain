@@ -1,11 +1,17 @@
 use super::*;
 use crate::{InlineContent, InlineFragment, IntakeEvent};
 
+pub(super) struct RenderedText {
+    pub(super) markdown: String,
+    pub(super) visible: Vec<String>,
+    pub(super) annotations: Vec<Vec<InlineAnnotation>>,
+}
+
 pub(super) fn render(
     manifest: &mut PackageManifest,
     original: &str,
     events: Vec<IntakeEvent>,
-) -> Result<String, CatalogError> {
+) -> Result<RenderedText, CatalogError> {
     // Markdown already has a parsed surface syntax. Preserve that syntax,
     // including entity tokens, while normalizing its physical line endings.
     let (mut markdown, offsets) = if manifest.source_format == SourceFormat::Markdown {
@@ -16,6 +22,7 @@ pub(super) fn render(
 
     let mut open_blocks = Vec::new();
     let mut visible = Vec::new();
+    let mut annotations = Vec::new();
     for event in events {
         match event {
             IntakeEvent::StartPart(part) => manifest.parts.push(part),
@@ -39,10 +46,45 @@ pub(super) fn render(
                 });
                 open_blocks.push(index);
                 visible.push(String::new());
+                annotations.push(Vec::new());
             }
             IntakeEvent::Inline(fragment) => {
                 let index = *open_blocks.last().ok_or_else(invalid_package)?;
                 let block = &manifest.blocks[index];
+                if !offsets.is_empty() {
+                    let annotation = match &fragment.content {
+                        InlineContent::Open(markup) => {
+                            let span = fragment.source.span();
+                            Some(InlineAnnotation::Markup {
+                                markdown: markdown_span(
+                                    markdown_offset(&offsets, span.start(), &markdown)?,
+                                    markdown_offset(&offsets, span.end(), &markdown)?,
+                                    &markdown,
+                                )?,
+                                markup: markup.clone(),
+                            })
+                        }
+                        InlineContent::FootnoteReference {
+                            identifier,
+                            definition,
+                        } => {
+                            let span = fragment.source.span();
+                            Some(InlineAnnotation::FootnoteReference {
+                                markdown: markdown_span(
+                                    markdown_offset(&offsets, span.start(), &markdown)?,
+                                    markdown_offset(&offsets, span.end(), &markdown)?,
+                                    &markdown,
+                                )?,
+                                identifier: identifier.clone(),
+                                definition: *definition,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(annotation) = annotation {
+                        annotations[index].push(annotation);
+                    }
+                }
                 if let Some((range, runs)) =
                     render_fragment(&fragment, &mut markdown, &offsets, &mut visible[index])?
                 {
@@ -73,7 +115,11 @@ pub(super) fn render(
 
     validate_runs(manifest, original, &markdown, &visible)?;
 
-    Ok(markdown)
+    Ok(RenderedText {
+        markdown,
+        visible,
+        annotations,
+    })
 }
 
 fn render_fragment(

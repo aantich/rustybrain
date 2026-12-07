@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn reconstruct(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
     styles: &Styles,
     preserve_space: bool,
@@ -58,7 +58,7 @@ pub(super) fn reconstruct(
 }
 
 pub(super) fn properties(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
 ) -> Result<(Option<String>, Option<u8>), IntakeError> {
     let mut style = None;
@@ -109,7 +109,7 @@ fn style_outline(styles: &Styles, id: &str) -> Option<u8> {
 }
 
 fn run(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
     preserve_space: bool,
     paragraph: &mut DocxParagraph,
@@ -130,7 +130,10 @@ fn run(
                     continue;
                 }
                 if word(&name, "t") {
-                    let value = text(reader, context)?;
+                    let value = text(reader, context, *remaining_text)?;
+                    reader
+                        .source_mut()
+                        .set_limit(context.max_buffered_text_bytes);
                     let value = if space(&attributes, preserve_space) {
                         value.as_str()
                     } else {
@@ -165,7 +168,7 @@ fn run(
 }
 
 fn run_properties(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
 ) -> Result<(bool, bool), IntakeError> {
     let mut bold = false;
@@ -194,14 +197,25 @@ fn run_properties(
 }
 
 fn text(
-    reader: &mut EventReader<impl Read>,
+    reader: &mut XmlReader<impl Read>,
     context: &ParseContext<'_>,
+    available: usize,
 ) -> Result<String, IntakeError> {
     let mut value = String::new();
     loop {
+        reader.source_mut().set_limit(available - value.len());
         match event(reader, context)? {
             XmlEvent::Characters(text) | XmlEvent::Whitespace(text) | XmlEvent::CData(text) => {
-                value.push_str(&text)
+                if text.len() > available - value.len() {
+                    return Err(IntakeError::LimitExceeded {
+                        resource: text_budget::RESOURCE,
+                    });
+                }
+                if value.is_empty() {
+                    value = text;
+                } else {
+                    value.push_str(&text);
+                }
             }
             XmlEvent::EndElement { .. } => return Ok(value),
             XmlEvent::StartElement { .. } | XmlEvent::EndDocument => {
