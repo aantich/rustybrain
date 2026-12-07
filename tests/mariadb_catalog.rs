@@ -108,6 +108,10 @@ fn exercise_catalog(database: &str) {
     succeeded(sql(Some(database), CITATION_SELECTION_MIGRATION));
     succeeded(sql(
         Some(database),
+        include_str!("../migrations/0004_keyword_search.sql"),
+    ));
+    succeeded(sql(
+        Some(database),
         "INSERT INTO libraries VALUES ('work', 'finance'), ('work', 'sales');
          INSERT INTO sources VALUES ('work', 'finance', 'shared-file'), ('work', 'sales', 'shared-file');
          INSERT INTO source_revisions VALUES

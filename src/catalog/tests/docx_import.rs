@@ -441,7 +441,7 @@ fn visible_text(children: &[Node]) -> String {
         .collect()
 }
 
-fn docx(body: &str) -> Vec<u8> {
+pub(in crate::catalog) fn docx(body: &str) -> Vec<u8> {
     let document = format!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
     );

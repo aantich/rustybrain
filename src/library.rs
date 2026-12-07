@@ -29,5 +29,5 @@ pub enum LibraryAction {
 /// An evidence read checks the binding and the caller's current
 /// `ReadContent` grant. Unknown identifiers, scope mismatches, and denied
 /// reads all produce the same public unavailable result.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct CitationId(pub String);

@@ -9,6 +9,11 @@ mod markdown_adapter;
 mod package;
 mod plain_text_adapter;
 
+pub use catalog::keyword::{
+    KeywordHit, KeywordIndexIntent, KeywordIndexProfile, KeywordIndexRequestId, KeywordMatch,
+    KeywordSearchError, KeywordSearchPage, Passage, PassageByteSpan, PassageId, PassageSegment,
+    PassageTextRole, PublicationId, RepresentationRef, StagedKeywordIndex,
+};
 pub use catalog::{
     AnchorId, CatalogError, CitationSelection, MariaDbCatalog, RepresentationId, VerifiedPackage,
 };

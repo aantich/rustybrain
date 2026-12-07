@@ -1,5 +1,5 @@
 use super::*;
-mod docx_import;
+pub(super) mod docx_import;
 mod markdown_import;
 mod native;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
@@ -18,11 +18,16 @@ const REVISION_IDENTITY_MIGRATION: &str =
     include_str!("../../migrations/0002_source_revision_identity.sql");
 const CITATION_SELECTION_MIGRATION: &str =
     include_str!("../../migrations/0003_citation_selection.sql");
+const KEYWORD_SEARCH_MIGRATION: &str = include_str!("../../migrations/0004_keyword_search.sql");
 
-async fn migrate(pool: &MySqlPool) {
+pub(super) async fn migrate(pool: &MySqlPool) {
     sqlx::raw_sql(INITIAL_SCHEMA).execute(pool).await.unwrap();
     migrate_revision_identity(pool).await;
     sqlx::raw_sql(CITATION_SELECTION_MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(KEYWORD_SEARCH_MIGRATION)
         .execute(pool)
         .await
         .unwrap();
@@ -45,7 +50,7 @@ async fn mariadb_catalog_reopens_verified_manifests_with_current_grants() {
     with_test_database(exercise_catalog).await;
 }
 
-async fn with_test_database<F>(exercise: impl FnOnce(MySqlConnectOptions) -> F)
+pub(super) async fn with_test_database<F>(exercise: impl FnOnce(MySqlConnectOptions) -> F)
 where
     F: Future<Output = ()> + 'static,
 {
@@ -391,7 +396,7 @@ async fn exercise_catalog(options: MySqlConnectOptions) {
     pool.close().await;
 }
 
-fn caller(principal: &str) -> Caller {
+pub(super) fn caller(principal: &str) -> Caller {
     Caller {
         workspace_id: WorkspaceId("test-workspace".into()),
         principal_id: PrincipalId(principal.into()),
@@ -1152,6 +1157,10 @@ async fn exercise_v1_resolver(options: MySqlConnectOptions) {
 
     migrate_revision_identity(&pool).await;
     sqlx::raw_sql(CITATION_SELECTION_MIGRATION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(KEYWORD_SEARCH_MIGRATION)
         .execute(&pool)
         .await
         .unwrap();
